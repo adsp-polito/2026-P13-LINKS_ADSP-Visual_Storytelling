@@ -27,13 +27,18 @@ def _words(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
 
 
-_SENTENCE_END_RE = re.compile(r"(?<=[.!?])[\"'”’)\]]*\s+")
+_SENTENCE_RE = re.compile(r"\S.*?(?:[.!?][\"'”’)\]]*(?=\s)|$)", re.DOTALL)
 NR_BLOCK = 4
 
 
+def sentence_texts(text: str) -> list[str]:
+    """Sentences ending at ``.``, ``!`` or ``?`` + space (closing quotes/brackets kept), without
+    the ones that have no word."""
+    return [s.strip() for s in _SENTENCE_RE.findall(text.strip()) if _words(s)]
+
+
 def _sentences(text: str) -> list[list[str]]:
-    sentences = (_words(s) for s in _SENTENCE_END_RE.split(text.strip()))
-    return [s for s in sentences if s]
+    return [_words(s) for s in sentence_texts(text)]
 
 
 def _jaccard(a: list[str], b: list[str]) -> float:
@@ -64,25 +69,50 @@ def _todo(name: str) -> NotImplementedError:
 # ---------------------------------------------------------------- headline
 
 
-def groovist(gens: list[GeneratedStory], refs: Refs) -> Scores:
-    """GROOViST (Surikuchi et al., EMNLP 2023): visual grounding. Reference-free.
+def groovist(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
+    """GROOViST (Surikuchi et al., EMNLP 2023): visual grounding in (−1, 1). Reference-free.
 
-    CLIP matches the story's noun phrases to image regions across the **whole** sequence
-    (order-independent); phrases under the threshold count negatively; scores are weighted
-    by word **concreteness**. The threshold is fixed per dataset from the **reference**
-    stories, read from config (never hard-coded) and reused for every model. Keep the
-    per-phrase scores for error analysis.
+    Noun phrases are matched with CLIP to OWLv2 regions of all images of the sequence
+    (order-independent), penalised under the per-dataset threshold
+    ``eval.groovist_threshold`` and weighted by concreteness. A story without noun phrases
+    gets no score. Details in :mod:`p13.eval.groovist`.
     """
-    raise _todo("groovist")
+    from p13.eval import groovist as gv
+
+    return gv.score("groovist", gens, refs, cfg)
 
 
-def rovist_c(gens: list[GeneratedStory], refs: Refs) -> Scores:
-    """RoViST-C (Wang et al., Findings NAACL 2022): coherence from ALBERT **sentence-order
-    prediction** over consecutive sentences. Reference-free."""
-    raise _todo("rovist_c")
+def groovist_raw(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
+    """GROOViST before tanh: mean of weight · penalised alignment over the noun phrases.
+    Unbounded; shows differences that tanh squeezes together near 1."""
+    from p13.eval import groovist as gv
+
+    return gv.score("groovist_raw", gens, refs, cfg)
 
 
-def rovist_nr(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def groovist_grounded_share(
+    gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig
+) -> Scores:
+    """Share of the story's noun phrases whose alignment reaches θ, in [0, 1]."""
+    from p13.eval import groovist as gv
+
+    return gv.score("groovist_grounded_share", gens, refs, cfg)
+
+
+def rovist_c(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
+    """RoViST-C (Wang et al., Findings NAACL 2022): coherence in [0, 1]. Reference-free.
+
+    Mean over consecutive sentence pairs of the probability that the pair is in the right
+    order, from the authors' ALBERT-large sentence-order model; an exact repeat of the previous
+    sentence counts 0. A story with fewer than two sentences gets no score. Details in
+    :mod:`p13.eval.rovist_c`.
+    """
+    from p13.eval import rovist_c as rc
+
+    return rc.score(gens, cfg)
+
+
+def rovist_nr(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """RoViST-NR: non-redundancy in [0, 1]; higher = less repetition. Reference-free.
 
     Clean version of RoViST's idea (not a copy of the authors' code): words are lower-cased
@@ -135,20 +165,20 @@ def derive_dhm(
     return out
 
 
-def halluc_any(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def halluc_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """1 if ``halluc_ner`` or the object check finds at least one hallucination, else 0.
     Its mean over a group is the **hallucination rate** used in the decision rule."""
     raise _todo("halluc_any")
 
 
-def halluc_ner(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """Count of invented names / places / specific dates per story (spaCy NER: PERSON;
     GPE / LOC / FAC; DATE only for specific dates such as years or calendar dates, not vague
     phrases like "the weekend")."""
     raise _todo("halluc_ner")
 
 
-def halluc_obj_share(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def halluc_obj_share(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """Share of mentioned objects (spaCy nouns) that an open-vocabulary detector
     (OWLv2 / Grounding DINO) doesn't find in any image of the sequence (CHAIR-style).
 
@@ -159,7 +189,7 @@ def halluc_obj_share(gens: list[GeneratedStory], refs: Refs) -> Scores:
     raise _todo("halluc_obj_share")
 
 
-def n_objects(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def n_objects(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """Number of objects (spaCy nouns) the story mentions: the denominator of
     ``halluc_obj_share``. A count the report needs for pooling, not a score."""
     raise _todo("n_objects")
@@ -168,7 +198,7 @@ def n_objects(gens: list[GeneratedStory], refs: Refs) -> Scores:
 # ---------------------------------------------------------------- supporting
 
 
-def clipscore(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def clipscore(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """CLIPScore, a second grounding signal. Reference-free.
 
     Split the story into sentences, score each sentence against its **best-matching** image
@@ -195,12 +225,12 @@ def distinct_2(gens: list[GeneratedStory]) -> float:
     return len(unique) / total if total else 0.0
 
 
-def length(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def length(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """Story length in words (P1 asks for 50–100). Punctuation is not counted."""
     return {g.key: float(len(_words(g.story))) for g in gens}
 
 
-def reading_grade(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def reading_grade(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """Flesch–Kincaid grade level (e.g. via ``textstat``)."""
     raise _todo("reading_grade")
 
@@ -208,28 +238,28 @@ def reading_grade(gens: list[GeneratedStory], refs: Refs) -> Scores:
 # ---------------------------------------------------------------- comparability
 
 
-def bleu4(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def bleu4(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """BLEU-4 vs the cleaned reference (one ``pycocoevalcap`` call with METEOR, CIDEr,
     ROUGE-L). Comparability only."""
     raise _todo("bleu4")
 
 
-def meteor(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def meteor(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """METEOR vs the cleaned reference. Comparability only."""
     raise _todo("meteor")
 
 
-def cider(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def cider(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """CIDEr-D vs the cleaned reference. Needs the whole group for its IDF. Comparability only."""
     raise _todo("cider")
 
 
-def rouge_l(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def rouge_l(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """ROUGE-L F1 vs the cleaned reference. Comparability only."""
     raise _todo("rouge_l")
 
 
-def bertscore(gens: list[GeneratedStory], refs: Refs) -> Scores:
+def bertscore(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """BERTScore F1 vs the cleaned reference (roberta-large, baseline rescaling).
     Comparability only."""
     raise _todo("bertscore")
@@ -272,7 +302,8 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
        for grouping, never to compute a score.
     3. Load the cleaned references from ``<jsonl_dir>/<dataset>_<split>.jsonl``. A story
        without a reference is an error: eval must never quietly run on fewer stories.
-       The test split is refused unless ``eval.allow_test`` is true (final numbers only).
+       The final split of a dataset (``eval.final_split``: VIST test, VWP val, AESOP test)
+       is refused unless ``eval.allow_test`` is true (final numbers only).
        With ``with_human``, add the human baseline (:func:`human_stories`): one
        ``model="human"`` group per dataset split, covering every story id of the model
        groups there. The story files must then not contain ``model="human"`` stories.
@@ -295,6 +326,9 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
        :data:`GROUP_COLUMNS` + one column per corpus metric. Otherwise an old
        ``system_scores.csv`` is removed, so the two files always come from the same run.
 
+    Before scoring, the per-run side files (:data:`RUN_SIDE_FILES`, e.g. GROOViST's
+    per-phrase scores) are removed, so they always come from the same run as ``scores.csv``.
+
     Returns the path of ``scores.csv``.
     """
     names = _check_metric_names(cfg.eval.metrics)
@@ -304,10 +338,13 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
     corpus_names = [n for n in names if n in CORPUS_METRICS]
     groups = _group_stories(story_files)
     dataset_splits = {g[3:] for g in groups}
-    if not cfg.eval.allow_test and any(split == "test" for _, split in dataset_splits):
+    final = sorted(
+        f"{d} {s}" for d, s in dataset_splits if s == cfg.eval.final_split.get(d, "test")
+    )
+    if final and not cfg.eval.allow_test:
         raise ValueError(
-            "refusing to score the test split: it stays untouched until the final numbers "
-            "(set eval.allow_test=true for those)"
+            f"refusing to score the test split ({', '.join(final)}, eval.final_split): it stays "
+            "untouched until the final numbers (set eval.allow_test=true for those)"
         )
     refs = _load_refs(Path(cfg.data.jsonl_dir), dataset_splits)
     for group, gens in groups.items():
@@ -315,13 +352,15 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
     if with_human:
         groups = _add_human_groups(groups, refs)
     human_of = _check_dhm_inputs(names, groups) if derived_names else {}
+    for side_file in RUN_SIDE_FILES:
+        (cfg.run_dir / side_file).unlink(missing_ok=True)
 
     all_scores: dict[Group, dict[str, Scores]] = {}
     for group, gens in groups.items():
         log.info("scoring %d stories for %s", len(gens), _group_label(group))
         is_human = group[0] == HUMAN_MODEL
         all_scores[group] = {
-            name: {} if is_human and name in REFERENCE_METRICS else METRICS[name](gens, refs)
+            name: {} if is_human and name in REFERENCE_METRICS else METRICS[name](gens, refs, cfg)
             for name in metric_names
         }
     for group, human_group in human_of.items():
@@ -521,8 +560,10 @@ def _write_csv(path: Path, columns: list[str], rows: list[dict[str, object]]) ->
         raise
 
 
-METRICS: dict[str, Callable[[list[GeneratedStory], Refs], Scores]] = {
+METRICS: dict[str, Callable[[list[GeneratedStory], Refs, ExperimentConfig], Scores]] = {
     "groovist": groovist,
+    "groovist_raw": groovist_raw,
+    "groovist_grounded_share": groovist_grounded_share,
     "rovist_c": rovist_c,
     "rovist_nr": rovist_nr,
     "halluc_any": halluc_any,
@@ -543,6 +584,8 @@ METRICS: dict[str, Callable[[list[GeneratedStory], Refs], Scores]] = {
 CORPUS_METRICS: dict[str, Callable[[list[GeneratedStory]], float]] = {
     "distinct_2": distinct_2,
 }
+
+RUN_SIDE_FILES: tuple[str, ...] = ("groovist_phrases.jsonl", "groovist_settings.json")
 
 HUMAN_MODEL = "human"
 HUMAN_PROMPT_ID = "reference"
