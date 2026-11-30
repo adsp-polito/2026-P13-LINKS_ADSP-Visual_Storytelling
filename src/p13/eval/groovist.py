@@ -4,8 +4,9 @@ Clean reimplementation of https://github.com/akskuchi/groovist with our own regi
 
 1. Noun phrases: spaCy ``noun_chunks`` of the story, lower-cased, VIST placeholders such as
    ``[male]`` turned into plain words, single-pronoun chunks dropped, duplicates dropped.
-2. Regions: per image, the whole image plus the ``eval.regions_per_image`` boxes with the
-   highest OWLv2 objectness (after non-maximum suppression).
+2. Regions: per image (shrunk to long side ``data.max_image_side`` if larger, as the model
+   sees it), the whole image plus the ``eval.regions_per_image`` boxes with the highest OWLv2
+   objectness (after non-maximum suppression).
 3. Alignment of a phrase = 2.5 · the highest CLIP cosine between the phrase and any region of
    any image of the sequence (order-independent).
 4. Penalty: alignment ``a`` stays ``a`` if ``a >= θ`` and becomes ``a − θ`` otherwise, with
@@ -245,12 +246,23 @@ def log_unrated(rows: list[dict[str, Any]]) -> None:
         )
 
 
-CHECKED_SETTINGS = ("clip_model", "region_model", "regions_per_image", "spacy_model", "dtype")
+CHECKED_SETTINGS = {
+    "clip_model": "eval.clip_model",
+    "region_model": "eval.region_model",
+    "regions_per_image": "eval.regions_per_image",
+    "max_image_side": "data.max_image_side",
+    "spacy_model": "eval.spacy_model",
+    "dtype": "eval.dtype",
+}
 SETTINGS_FILE = "groovist_settings.json"
 
 
 def current_settings(cfg: ExperimentConfig) -> dict[str, Any]:
-    return {name: getattr(cfg.eval, name) for name in CHECKED_SETTINGS}
+    out = {}
+    for name, key in CHECKED_SETTINGS.items():
+        section, attr = key.split(".")
+        out[name] = getattr(getattr(cfg, section), attr)
+    return out
 
 
 def settings_mismatches(cfg: ExperimentConfig, dataset: str) -> list[str]:
@@ -258,7 +270,7 @@ def settings_mismatches(cfg: ExperimentConfig, dataset: str) -> list[str]:
     calibrated = cfg.eval.groovist_threshold[dataset]
     return [
         f"{name}: θ was calibrated with {getattr(calibrated, name)!r}, "
-        f"this run has eval.{name}={value!r}"
+        f"this run has {CHECKED_SETTINGS[name]}={value!r}"
         for name, value in current_settings(cfg).items()
         if getattr(calibrated, name) != value
     ]
@@ -527,6 +539,7 @@ def load_backend(cfg: ExperimentConfig) -> Backend:
         e.clip_model,
         e.region_model,
         e.regions_per_image,
+        cfg.data.max_image_side,
         resolve_device(e.device),
         e.dtype,
     )
@@ -550,10 +563,13 @@ def _load_backend(
     clip_model: str,
     region_model: str,
     regions_per_image: int,
+    max_image_side: int,
     device: str,
     dtype: str,
 ) -> Backend:
-    return _ModelBackend(spacy_model, clip_model, region_model, regions_per_image, device, dtype)
+    return _ModelBackend(
+        spacy_model, clip_model, region_model, regions_per_image, max_image_side, device, dtype
+    )
 
 
 class _ModelBackend:
@@ -563,6 +579,7 @@ class _ModelBackend:
         clip_model: str,
         region_model: str,
         regions_per_image: int,
+        max_image_side: int,
         device: str,
         dtype: str,
     ) -> None:
@@ -588,6 +605,7 @@ class _ModelBackend:
         self._device = device
         self._dtype = getattr(torch, dtype)
         self._k = regions_per_image
+        self._side = max_image_side
         self._nlp = spacy.load(spacy_model)
         self._clip = CLIPModel.from_pretrained(clip_model, dtype=self._dtype).to(device).eval()
         self._clip_proc = CLIPProcessor.from_pretrained(clip_model)
@@ -620,7 +638,7 @@ class _ModelBackend:
             from PIL import Image
 
             with Image.open(image_path) as im:
-                image = im.convert("RGB")
+                image = shrink(im.convert("RGB"), self._side)
             crops = [image] + [image.crop(box) for box in self._boxes(image)]
             inputs = self._clip_proc(images=crops, return_tensors="pt")
             with self._torch.no_grad():
@@ -647,6 +665,17 @@ class _ModelBackend:
         objectness = out.objectness_logits[0].reshape(-1).float().cpu().numpy()
         boxes = out.pred_boxes[0].float().cpu().numpy()
         return select_boxes(boxes, objectness, image.width, image.height, self._k)
+
+
+def shrink(image: Any, max_side: int) -> Any:
+    """Long side ≤ ``max_side`` (never upscales), as ``p13.data.images.resize_long_side``."""
+    from PIL import Image
+
+    w, h = image.size
+    scale = max_side / max(w, h)
+    if scale >= 1:
+        return image
+    return image.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
 
 
 def _normalise(x: np.ndarray) -> np.ndarray:

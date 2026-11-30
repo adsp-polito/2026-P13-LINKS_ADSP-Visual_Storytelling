@@ -109,6 +109,7 @@ class GroovistThreshold:
     clip_model: str
     region_model: str
     regions_per_image: int
+    max_image_side: int
     spacy_model: str
     dtype: str
     device: str

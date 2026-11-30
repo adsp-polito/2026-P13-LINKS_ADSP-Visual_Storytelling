@@ -25,6 +25,7 @@ def _entry(theta=THETA, **changes):
         "clip_model": DEFAULT_EVAL.clip_model,
         "region_model": DEFAULT_EVAL.region_model,
         "regions_per_image": DEFAULT_EVAL.regions_per_image,
+        "max_image_side": 448,
         "spacy_model": DEFAULT_EVAL.spacy_model,
         "dtype": DEFAULT_EVAL.dtype,
         "device": "cuda",
@@ -470,6 +471,24 @@ def test_scoring_stops_when_settings_differ_from_calibration(
         evaluate(cfg, [gens])
     assert "eval.regions_per_image=5" in str(err.value)
     assert not (cfg.run_dir / "scores.csv").exists()
+
+
+def test_scoring_stops_when_the_image_side_differs_from_calibration(
+    tmp_path, story_dict, generated_dict, monkeypatch
+):
+    cfg, gens, _ = _setup(tmp_path, story_dict, generated_dict, monkeypatch, {"s1": "A dog."})
+    cfg.data.max_image_side = 1024
+    with pytest.raises(ValueError, match="max_image_side: θ was calibrated with 448") as err:
+        evaluate(cfg, [gens])
+    assert "data.max_image_side=1024" in str(err.value)
+
+
+def test_shrink_caps_the_long_side_and_never_upscales():
+    from PIL import Image
+
+    assert gv.shrink(Image.new("RGB", (896, 600)), 448).size == (448, 300)
+    assert gv.shrink(Image.new("RGB", (300, 1000)), 448).size == (134, 448)
+    assert gv.shrink(Image.new("RGB", (200, 100)), 448).size == (200, 100)
 
 
 def test_device_is_recorded_but_not_checked(tmp_path, story_dict, generated_dict, monkeypatch):
