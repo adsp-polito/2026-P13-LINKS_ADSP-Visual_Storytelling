@@ -112,7 +112,8 @@ def group_sis(sis: dict) -> list[RawStory]:
 
     Stories keep the order in which their ``story_id`` first appears in the file;
     photos inside a story are sorted by ``worker_arranged_photo_order``. Raises
-    ``ValueError`` if the annotations of one story name more than one ``album_id``.
+    ``ValueError`` if an annotation has no ``album_id`` or the annotations of one story
+    name more than one ``album_id`` (0 such cases in the real train/val/test files).
     """
     by_story: dict[str, list[dict]] = defaultdict(list)
     for ann in _flatten(sis["annotations"]):
@@ -121,6 +122,8 @@ def group_sis(sis: dict) -> list[RawStory]:
     stories = []
     for story_id, anns in by_story.items():
         anns.sort(key=lambda a: int(a["worker_arranged_photo_order"]))
+        if any(a.get("album_id") in (None, "") for a in anns):
+            raise ValueError(f"VIST story {story_id} has an annotation without album_id")
         albums = sorted({str(a["album_id"]) for a in anns})
         if len(albums) != 1:
             raise ValueError(f"VIST story {story_id} spans {len(albums)} albums: {albums}")

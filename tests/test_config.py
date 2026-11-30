@@ -69,6 +69,29 @@ def test_unquoted_number_subset_in_yaml():
     assert parse_config_dict({"data": {"subset": 791}}).data.subset == "791"
 
 
+def test_numbers_become_text_only_for_subset():
+    # YAML reads 0710 as the octal int 456; other text fields must not accept it.
+    with pytest.raises(ConfigError, match="experiment:name"):
+        load_config("configs/e0_zeroshot.yaml", ["experiment.name=0710"])
+
+
+def test_subset_with_leading_zero_is_rejected():
+    with pytest.raises(ConfigError, match="leading 0"):
+        load_config("configs/e0_zeroshot.yaml", ["data.subset=0710"])
+
+
+def test_dev_subset_must_match_dev_subset_size():
+    # prepare names the dev list after dev_subset_size; generate/eval read data.subset.
+    with pytest.raises(ConfigError, match="dev_subset_size"):
+        load_config("configs/e0_zeroshot.yaml", ["data.dev_subset_size=100"])
+    with pytest.raises(ConfigError, match="dev_subset_size"):
+        load_config("configs/e0_zeroshot.yaml", ["data.subset=dev100"])
+    cfg = load_config(
+        "configs/e0_zeroshot.yaml", ["data.subset=dev100", "data.dev_subset_size=100"]
+    )
+    assert (cfg.data.subset, cfg.data.dev_subset_size) == ("dev100", 100)
+
+
 def test_prompts_text():
     assert get_prompt("P0") == "Write a coherent story from this sequence of images."
     p1 = get_prompt("P1")

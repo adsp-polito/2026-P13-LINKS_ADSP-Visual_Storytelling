@@ -82,6 +82,12 @@ def test_group_sis_rejects_story_with_two_albums():
         group_sis(sis)
 
 
+def test_group_sis_rejects_annotation_without_album():
+    sis = {"annotations": [_sis("1", "p1", 0, "hi .", None)]}
+    with pytest.raises(ValueError, match="without album_id"):
+        group_sis(sis)
+
+
 def test_per_photo_text_missing_file_returns_empty(tmp_path):
     assert per_photo_text(tmp_path / "missing.json") == {}
 
@@ -240,6 +246,7 @@ def _cfg(root: Path):
                 "image_dir": str(root / "images"),
                 "jsonl_dir": str(root / "processed"),
                 "splits_dir": str(root / "splits"),
+                "subset": "dev2",
                 "dev_subset_size": 2,
             }
         }

@@ -470,6 +470,7 @@ def _cfg(root: Path):
                 "image_dir": str(root / "images"),
                 "jsonl_dir": str(root / "processed"),
                 "splits_dir": str(root / "splits"),
+                "subset": "dev2",
                 "dev_subset_size": 2,
             }
         }
