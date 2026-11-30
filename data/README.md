@@ -37,9 +37,17 @@ SIS = stories of images in sequence (our training target).
   (mostly the CSV lost the 10th link; 15 in val, 373 in train before `val_overlap`),
   duplicates with the same images and the same anonymised text (2,294 in train before
   `val_overlap`), and the usual length / missing / broken checks. The test CSV is blind (no
-  stories): VWP val is our VWP test set, and VWP dev comes from train.
-- Id lists: `vwp_train_dev200` (at most one story per scene) and `vwp_val_791` (one story
-  per image sequence; several writers often wrote about the same shots).
+  stories): VWP val is our VWP **test** set; **validation** and **train** both come from
+  VWP train.
+- Id lists, with no movie in two sets (#25). VWP splits by scene, not by movie: 38 of the 42
+  val movies are also in train (and its blind test shares 29 of its 31 movies with train),
+  so we split by movie ourselves:
+  - test = `vwp_val_791`: one story per image sequence (several writers often wrote about
+    the same shots); 42 movies.
+  - validation = `vwp_train_dev200`: one story per scene, from 19 train movies that are not
+    in val (whole movies, picked with seed 42 until they hold 200 scenes).
+  - train = `vwp_train_5265`: every kept story of the other 89 train movies that are not in
+    val. Train stories of the 38 val movies stay in `vwp_train.jsonl` but are in no list.
 
 ## Id lists and groups
 
@@ -47,13 +55,15 @@ SIS = stories of images in sequence (our training target).
 `data/splits/<dataset>_<split>_<tag>.txt`. Run generation once per dataset and split (see
 the E0 configs). `p13-prepare` writes each list once (seed 42) and never overwrites it.
 
-| Dataset | Dev (prompt tuning) | Final test |
-|---|---|---|
-| VIST | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
-| VWP | `vwp_train_dev200` | `vwp_val_791` |
+| Dataset | Train (LoRA) | Validation (prompt tuning, model choice) | Test |
+|---|---|---|---|
+| VIST | – (not prepared yet) | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
+| VWP | `vwp_train_5265` | `vwp_train_dev200` | `vwp_val_791` |
 
 `p13-prepare` also writes `data/processed/<dataset>_<split>_groups.tsv` (`id`, `group`; the
 VWP scene or the VIST album) for the cluster bootstrap in eval. It is gitignored and shared with the JSONL.
+For VWP it also writes `vwp_<split>_movies.tsv` (same format; the group is the movie, CSV
+`imdb_id`).
 
 ## Licensing / GDPR
 

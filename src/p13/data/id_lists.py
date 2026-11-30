@@ -85,6 +85,16 @@ def check_committed_lists(
         _check_built(path, built, drops)
 
 
+def count_lists(splits_dir: str | Path, dataset: str, split: str) -> list[Path]:
+    """The committed lists of ``dataset`` / ``split`` named by their size (``vwp_val_791``)."""
+    prefix = f"{dataset}_{split}_"
+    return [
+        p
+        for p in committed_lists(splits_dir, dataset, split)
+        if _SIZE_TAG_RE.fullmatch(p.stem.removeprefix(prefix))
+    ]
+
+
 def ensure_count_list(
     splits_dir: str | Path,
     dataset: str,
@@ -99,12 +109,7 @@ def ensure_count_list(
     size; ``<dataset>_<split>_<len(ids)>.txt`` is written only if none exists yet. Raises if
     there are several size-named lists, because then it is unclear which one is the test set.
     """
-    prefix = f"{dataset}_{split}_"
-    sized = [
-        p
-        for p in committed_lists(splits_dir, dataset, split)
-        if _SIZE_TAG_RE.fullmatch(p.stem.removeprefix(prefix))
-    ]
+    sized = count_lists(splits_dir, dataset, split)
     if len(sized) > 1:
         raise RuntimeError(
             f"several size-named lists for {dataset} {split}: {[p.name for p in sized]}; "
