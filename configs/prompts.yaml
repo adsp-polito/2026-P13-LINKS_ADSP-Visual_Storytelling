@@ -13,11 +13,13 @@ prompts:
       Describe only what is visible in the images; do not invent names, dates, places
       or objects.
   P2:
-    description: Connected past-tense story, consistent people, strict grounding, one sentence per image.
+    description: Connected single-paragraph past-tense story, consistent people, strict grounding, period-ended sentences.
     text: >-
       Write one connected story in the third-person past tense that follows these images in
-      order, with about one concise sentence per image. Refer to recurring people consistently
-      across images using simple descriptions and pronouns instead of introducing them as new
-      in each sentence. Use only visible people, objects, actions, and settings; do not invent
-      names, places, dates, unseen events, or meta words like "photo", "image", "camera", or
-      "scene". Output only the story.
+      order, with about one short sentence per image, linked as one narrative rather than
+      separate captions. Refer to recurring people consistently across images using simple
+      descriptions (first "a man", then "the man" or "he") instead of introducing them as new
+      each time. Use only visible people, objects, actions, and settings; do not invent names,
+      places, dates, unseen events, or words like "photo", "image", "camera", or "scene", and
+      do not repeat sentences or phrases. Write one plain paragraph with every sentence ending
+      in a period and no title, list, or formatting. Output only the story.

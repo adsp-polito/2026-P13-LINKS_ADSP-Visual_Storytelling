@@ -99,6 +99,7 @@ def test_prompts_text():
     p2 = get_prompt("P2")
     assert "third-person past tense" in p2
     assert "do not invent names" in p2
+    assert "one plain paragraph" in p2
     assert p2.endswith("Output only the story.")
     with pytest.raises(KeyError):
         get_prompt("P99")
