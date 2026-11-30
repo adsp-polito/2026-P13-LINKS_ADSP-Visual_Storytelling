@@ -27,13 +27,18 @@ def _words(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
 
 
-_SENTENCE_END_RE = re.compile(r"(?<=[.!?])[\"'”’)\]]*\s+")
+_SENTENCE_RE = re.compile(r"\S.*?(?:[.!?][\"'”’)\]]*(?=\s)|$)", re.DOTALL)
 NR_BLOCK = 4
 
 
+def sentence_texts(text: str) -> list[str]:
+    """Sentences ending at ``.``, ``!`` or ``?`` + space (closing quotes/brackets kept), without
+    the ones that have no word."""
+    return [s.strip() for s in _SENTENCE_RE.findall(text.strip()) if _words(s)]
+
+
 def _sentences(text: str) -> list[list[str]]:
-    sentences = (_words(s) for s in _SENTENCE_END_RE.split(text.strip()))
-    return [s for s in sentences if s]
+    return [_words(s) for s in sentence_texts(text)]
 
 
 def _jaccard(a: list[str], b: list[str]) -> float:
@@ -95,9 +100,16 @@ def groovist_grounded_share(
 
 
 def rovist_c(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """RoViST-C (Wang et al., Findings NAACL 2022): coherence from ALBERT **sentence-order
-    prediction** over consecutive sentences. Reference-free."""
-    raise _todo("rovist_c")
+    """RoViST-C (Wang et al., Findings NAACL 2022): coherence in [0, 1]. Reference-free.
+
+    Mean over consecutive sentence pairs of the probability that the pair is in the right
+    order, from the authors' ALBERT-large sentence-order model; an exact repeat of the previous
+    sentence counts 0. A story with fewer than two sentences gets no score. Details in
+    :mod:`p13.eval.rovist_c`.
+    """
+    from p13.eval import rovist_c as rc
+
+    return rc.score(gens, cfg)
 
 
 def rovist_nr(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:

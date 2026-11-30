@@ -169,6 +169,9 @@ class EvalSection:
         }
     )
     ignore_threshold_mismatch: bool = False
+    rovist_c_base_model: str = "albert/albert-large-v1"
+    rovist_c_weights: str = "data/raw/rovist_c/sop_albert_large.safetensors"
+    rovist_c_batch_size: int = 32
 
 
 @dataclass
@@ -340,5 +343,7 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
             raise ConfigError(f"eval.{key}: unknown dataset(s) {bad}; expected {list(DATASETS)}")
     if cfg.eval.regions_per_image < 0:
         raise ConfigError("eval.regions_per_image must be >= 0")
+    if cfg.eval.rovist_c_batch_size < 1:
+        raise ConfigError("eval.rovist_c_batch_size must be >= 1")
     if cfg.hub.push_adapter and not cfg.hub.repo_id:
         raise ConfigError("hub.push_adapter is true but hub.repo_id is empty")
