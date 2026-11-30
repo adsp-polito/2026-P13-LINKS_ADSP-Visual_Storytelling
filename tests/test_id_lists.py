@@ -3,7 +3,7 @@
 import pytest
 
 from p13.common.subset import read_ids, write_ids
-from p13.data.id_lists import check_committed_lists, ensure_count_list, one_per_group
+from p13.data.id_lists import check_committed_lists, count_lists, ensure_count_list, one_per_group
 
 _DROPS = {"missing_image": 0, "broken_image": 0}
 
@@ -62,3 +62,11 @@ def test_ensure_count_list_refuses_two_size_named_lists(tmp_path):
 
     with pytest.raises(RuntimeError, match="several size-named lists"):
         ensure_count_list(tmp_path, "vwp", "val", ["1"], {"1"}, _DROPS)
+
+
+def test_count_lists_finds_only_lists_named_by_their_size(tmp_path):
+    write_ids(tmp_path / "vwp_train_dev2.txt", ["1"])
+    write_ids(tmp_path / "vwp_train_5.txt", ["1"])
+    write_ids(tmp_path / "vwp_val_4.txt", ["1"])
+
+    assert [p.name for p in count_lists(tmp_path, "vwp", "train")] == ["vwp_train_5.txt"]

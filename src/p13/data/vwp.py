@@ -23,9 +23,12 @@ Pipeline for :func:`prepare`:
    image that is missing or cannot be decoded (``drop_counts`` says why).
 4. Resize images to long side ≤ ``cfg.data.max_image_side`` into ``data/images/vwp/<split>/``.
 5. Write ``data/processed/vwp_<split>.jsonl``, ``vwp_<split>_groups.tsv`` (id -> scene,
-   for the cluster bootstrap in eval) and the committed id lists: for train the dev list
-   (``vwp_train_dev200``, at most one story per scene), for val the test list
-   (``vwp_val_791``, one story per image sequence). See :func:`_write_id_lists`.
+   for the cluster bootstrap in eval), ``vwp_<split>_movies.tsv`` (id -> movie, the CSV
+   ``imdb_id``) and the committed id lists, with no movie in two sets (VWP itself splits
+   by scene, not by movie): **test** = ``vwp_val_791`` (VWP val, one story per image
+   sequence), **validation** = ``vwp_train_dev200`` (one story per scene, from a few train
+   movies that are not in val) and **train** = ``vwp_train_<n>`` (every kept story of the
+   other train movies that are not in val). See :func:`_write_id_lists`.
 
 The test split is blind (the CSV has images but no stories), so :func:`prepare` refuses it.
 """
@@ -36,6 +39,7 @@ import ast
 import csv
 import difflib
 import logging
+import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -46,12 +50,16 @@ from p13.common.jsonl import write_jsonl
 from p13.common.schema import MAX_IMAGES, MIN_IMAGES, StoryRecord
 from p13.common.subset import (
     groups_path,
+    read_ids,
     sample_ids,
+    subset_file,
     subset_path,
     write_groups,
 )
 from p13.data.id_lists import (
     check_committed_lists,
+    committed_lists,
+    count_lists,
     ensure_count_list,
     ensure_id_list,
     one_per_group,
@@ -118,6 +126,7 @@ WORD_NAMES = frozenset(
 # folder + file (unique for every URL), not after the shot alone.
 _URL_RE = re.compile(r"/(tt\d+_[^/]*)/(shot_\d+_img_\d+)\.\w+$")
 _EMPTY = ("", "{}")  # how the VWP CSV marks an empty cell
+_MOVIE_RE = re.compile(r"tt\d+")  # CSV imdb_id, e.g. "tt0047396"
 _N_LINKS, _N_CHARS = 10, 5
 
 # Why a whole story can be dropped (keys of the ``drop_counts`` dict).
@@ -310,12 +319,15 @@ class RawStory:
     text: str  # final story text (see story_text)
     aligned: bool = True  # links and texts both fill slots 0..n-1 with no gap
     listed_shots: frozenset[Shot] = frozenset()  # (movie, shot) of each img_id_list entry
+    movie_id: str = ""  # CSV imdb_id, e.g. "tt0047396": the movie of every image
 
 
 def read_csv(path: Path) -> list[RawStory]:
     """Step 1–2: one :class:`RawStory` per CSV row, in file order.
 
-    Raises if two rows share a ``story_id``, because record ids must be unique per split.
+    Raises if two rows share a ``story_id``, because record ids must be unique per split,
+    or if a row's ``imdb_id`` is not the movie of its image folders (``tt<imdb>_...``; they
+    match on every row of VWP v2.1), because the id lists split the data by movie.
     """
     stories = []
     seen_ids: set[str] = set()
@@ -328,13 +340,21 @@ def read_csv(path: Path) -> list[RawStory]:
             link_slots = [i for i in range(_N_LINKS) if row[f"link{i}"].strip() not in _EMPTY]
             text_slots = [i for i in range(_N_LINKS) if row[f"text{i}"].strip()]
             urls = tuple(row[f"link{i}"].strip() for i in link_slots)
+            keys = tuple(image_key(u) for u in urls)
+            movie_id = row["imdb_id"].strip()
+            folders = {m.group(1) for k in keys if (m := _KEY_SHOT_RE.match(k))}
+            if not _MOVIE_RE.fullmatch(movie_id) or folders - {movie_id}:
+                raise ValueError(
+                    f"{path}: story {story_id!r} has imdb_id {movie_id!r} "
+                    f"but images from {sorted(folders)}"
+                )
             names = [c for i in range(_N_CHARS) if (c := row[f"char{i}"].strip()) not in _EMPTY]
             listed = [str(x) for x in ast.literal_eval(row["img_id_list"])]
             stories.append(
                 RawStory(
                     story_id=story_id,
                     scene_id=row["scene_full_id"].strip(),
-                    image_keys=tuple(image_key(u) for u in urls),
+                    image_keys=keys,
                     urls=urls,
                     n_listed=len(listed),
                     n_texts=len(text_slots),
@@ -344,6 +364,7 @@ def read_csv(path: Path) -> list[RawStory]:
                     listed_shots=frozenset(
                         m.groups() for x in listed if (m := _LISTED_SHOT_RE.match(x))
                     ),
+                    movie_id=movie_id,
                 )
             )
     return stories
@@ -445,38 +466,144 @@ def build_records(
     return records, drops
 
 
+def movies_path(jsonl_dir: str | Path, split: str) -> Path:
+    """``<jsonl_dir>/vwp_<split>_movies.tsv``: story id -> movie (CSV ``imdb_id``).
+
+    Same format as the groups file (``id<TAB>group`` header), so ``read_groups`` reads it.
+    """
+    return Path(jsonl_dir) / f"vwp_{split}_movies.tsv"
+
+
+def pick_validation_movies(
+    ids: set[str], movie_of: dict[str, str], scene_of: dict[str, str], n_scenes: int, seed: int
+) -> set[str]:
+    """Whole movies, in a seeded random order, until they hold at least ``n_scenes`` scenes.
+
+    Movies are sorted before the shuffle, so the pick is deterministic. Raises if that would
+    take every movie, because then nothing is left for the train list.
+    """
+    scenes: dict[str, set[str]] = defaultdict(set)
+    for i in ids:
+        scenes[movie_of[i]].add(scene_of[i])
+    order = sorted(scenes)
+    random.Random(seed).shuffle(order)
+    picked: set[str] = set()
+    n = 0
+    for movie in order:
+        if n >= n_scenes:
+            break
+        picked.add(movie)
+        n += len(scenes[movie])
+    if n < n_scenes or len(picked) == len(order):
+        total = sum(len(s) for s in scenes.values())
+        raise ValueError(
+            f"not enough VWP train movies: {len(order)} movies with {total} scenes cannot "
+            f"give {n_scenes} validation scenes and keep at least one movie for train"
+        )
+    return picked
+
+
+def _check_movie_split(
+    lists: dict[str, list[str]],
+    train_name: str,
+    movie_of: dict[str, str],
+    scene_of: dict[str, str],
+    test_movies: set[str],
+) -> None:
+    """Raise unless the VWP train lists keep test, validation and train apart.
+
+    ``lists`` maps each list name to its ids; ``train_name`` is the train list and every
+    other list is a validation list. No list may have a story from a test movie, and no
+    validation list may share a movie or a scene with the train list.
+    """
+    train = lists[train_name]
+    train_movies = {movie_of[i] for i in train}
+    train_scenes = {scene_of[i] for i in train}
+    for name, ids in sorted(lists.items()):
+        movies = {movie_of[i] for i in ids}
+        used = movies & test_movies
+        if used:
+            raise RuntimeError(
+                f"{name} has stories from {len(used)} movie(s) of VWP val, our test set "
+                f"(e.g. {min(used)}); delete it and run p13-prepare again"
+            )
+        if name == train_name:
+            continue
+        shared_movies = movies & train_movies
+        shared_scenes = {scene_of[i] for i in ids} & train_scenes
+        if shared_movies or shared_scenes:
+            raise RuntimeError(
+                f"{name} and {train_name} share {len(shared_movies)} movie(s) and "
+                f"{len(shared_scenes)} scene(s); delete {name} and run p13-prepare again"
+            )
+
+
 def _write_id_lists(
     cfg: ExperimentConfig,
     split: str,
     records: list[StoryRecord],
     drops: dict[str, int],
     scene_of: dict[str, str],
+    movie_of: dict[str, str],
+    test_movies: set[str],
 ) -> None:
-    """Committed id lists (seed ``cfg.experiment.seed``).
+    """Committed id lists (seed ``cfg.experiment.seed``), with no movie in two sets.
 
-    * train: ``vwp_train_dev<N>``, N = ``data.dev_subset_size`` stories, at most one per
-      scene, for prompt tuning (VWP val is our test set, so dev comes from train).
     * val: ``vwp_val_<n>``, one story per image sequence (n = 791 on VWP v2.1): the final
-      test list. Several writers often told a story about the same shots; one is enough.
+      **test** list. Several writers often told a story about the same shots; one is enough.
       An existing ``vwp_val_<n>`` is kept, never replaced by one with another size.
+    * train: VWP splits by scene, not by movie (38 of the 42 val movies are also in train),
+      so stories of ``test_movies`` (every movie in the val CSV) go into no list. From the
+      other movies, whole movies are picked (:func:`pick_validation_movies`) until they hold
+      N = ``data.dev_subset_size`` scenes: the **validation** list ``vwp_train_dev<N>``, one
+      story per scene. Every kept story of the remaining movies is the **train** list
+      ``vwp_train_<n>``, named by its size and kept like ``vwp_val_<n>``.
 
     Every committed list of the split is checked first: raises if a listed story was not
-    built (e.g. one of its images is missing or broken).
+    built (e.g. one of its images is missing or broken). For train, the lists as they will
+    be after this run (committed files win) are checked with :func:`_check_movie_split`
+    before anything is written, so an old dev list that is not movie-disjoint stops the run.
     """
     seed = cfg.experiment.seed
+    splits_dir = cfg.data.splits_dir
     built = {r.id for r in records}
-    check_committed_lists(cfg.data.splits_dir, "vwp", split, built, drops)
-    if split == "train":
-        size = cfg.data.dev_subset_size
-        per_scene = one_per_group(built, scene_of, seed)
-        if len(per_scene) < size:
-            log.warning("VWP train: only %d scenes, so the dev list is smaller", len(per_scene))
-        path = subset_path(cfg.data.splits_dir, "vwp", "train", size)
-        ensure_id_list(path, sample_ids(per_scene, size, seed), built, drops)
-    else:
+    check_committed_lists(splits_dir, "vwp", split, built, drops)
+    if split != "train":
         sequence_of = {r.id: "\n".join(r.images) for r in records}
         ids = sorted(one_per_group(built, sequence_of, seed), key=lambda i: (len(i), i))
-        ensure_count_list(cfg.data.splits_dir, "vwp", "val", ids, built, drops)
+        ensure_count_list(splits_dir, "vwp", "val", ids, built, drops)
+        return
+
+    size = cfg.data.dev_subset_size
+    pool = {i for i in built if movie_of[i] not in test_movies}
+    val_movies = pick_validation_movies(pool, movie_of, scene_of, size, seed)
+    val_pool = {i for i in pool if movie_of[i] in val_movies}
+    dev_ids = sample_ids(one_per_group(val_pool, scene_of, seed), size, seed)
+    train_pool = [i for i in pool if movie_of[i] not in val_movies]
+    train_ids = sorted(train_pool, key=lambda i: (len(i), i))
+
+    dev_path = subset_path(splits_dir, "vwp", "train", size)
+    sized = count_lists(splits_dir, "vwp", "train")
+    new_train_path = subset_file(splits_dir, "vwp", "train", str(len(train_ids)))
+    train_path = sized[0] if sized else new_train_path
+    lists = {p.name: read_ids(p) for p in committed_lists(splits_dir, "vwp", "train")}
+    lists.setdefault(dev_path.name, dev_ids)
+    lists.setdefault(train_path.name, train_ids)
+    _check_movie_split(lists, train_path.name, movie_of, scene_of, test_movies)
+    log.info(
+        "VWP train lists: %d stories of %d val movies in no list; validation %d movies, "
+        "%d scenes, %d stories (%d unused); train %d movies, %d stories",
+        len(built) - len(pool),
+        len({movie_of[i] for i in built} & test_movies),
+        len(val_movies),
+        len({scene_of[i] for i in val_pool}),
+        len(dev_ids),
+        len(val_pool) - len(dev_ids),
+        len({movie_of[i] for i in train_ids}),
+        len(train_ids),
+    )
+    ensure_count_list(splits_dir, "vwp", "train", train_ids, built, drops)
+    ensure_id_list(dev_path, dev_ids, built, drops)
 
 
 def prepare(cfg: ExperimentConfig, split: str) -> Path:
@@ -500,14 +627,18 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
             f"{raw_image_dir} not found; run: python data/download_vwp.py --split {split}"
         )
     exclude_shots: set[Shot] = set()
+    test_movies: set[str] = set()
     if split == "train":
         val_csv = raw_dir / csv_name("val")
         if not val_csv.is_file():
             raise FileNotFoundError(
-                f"{val_csv} not found: train drops every story that shares a shot with val; "
+                f"{val_csv} not found: train drops every story that shares a shot with val "
+                "and leaves the val movies out of its id lists; "
                 "run: python data/download_vwp.py --split train"
             )
-        exclude_shots = set().union(*(shots_of(s) for s in read_csv(val_csv)))
+        val_stories = read_csv(val_csv)
+        exclude_shots = set().union(*(shots_of(s) for s in val_stories))
+        test_movies = {s.movie_id for s in val_stories}
     stories = read_csv(csv_path)
     records, drops = build_records(
         stories,
@@ -527,8 +658,10 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
     log.info("VWP %s: wrote %d records to %s", split, n, out_path)
 
     scene_of = {s.story_id: s.scene_id for s in stories}
+    movie_of = {s.story_id: s.movie_id for s in stories}
     write_groups(
         groups_path(cfg.data.jsonl_dir, "vwp", split), {r.id: scene_of[r.id] for r in records}
     )
-    _write_id_lists(cfg, split, records, drops, scene_of)
+    write_groups(movies_path(cfg.data.jsonl_dir, split), {r.id: movie_of[r.id] for r in records})
+    _write_id_lists(cfg, split, records, drops, scene_of, movie_of, test_movies)
     return out_path
