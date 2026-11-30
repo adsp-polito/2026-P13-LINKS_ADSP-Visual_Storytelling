@@ -12,3 +12,12 @@ prompts:
       Write about one sentence per image, in the third person, 50–100 words in total.
       Describe only what is visible in the images; do not invent names, dates, places
       or objects.
+  P2:
+    description: Connected past-tense story, consistent people, strict grounding, one sentence per image.
+    text: >-
+      Write one connected story in the third-person past tense that follows these images in
+      order, with about one concise sentence per image. Refer to recurring people consistently
+      across images using simple descriptions and pronouns instead of introducing them as new
+      in each sentence. Use only visible people, objects, actions, and settings; do not invent
+      names, places, dates, unseen events, or meta words like "photo", "image", "camera", or
+      "scene". Output only the story.
