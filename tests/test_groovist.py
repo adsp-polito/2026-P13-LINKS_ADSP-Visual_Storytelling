@@ -241,6 +241,55 @@ def test_groovist_needs_a_threshold_for_every_dataset(
         evaluate(cfg, [gens])
 
 
+def _with_calibration_list(cfg, tmp_path, ids):
+    splits = tmp_path / "splits"
+    splits.mkdir(exist_ok=True)
+    (splits / "vist_val_cal.txt").write_text("".join(f"{i}\n" for i in ids), encoding="utf-8")
+    cfg.data.splits_dir = str(splits)
+    cfg.eval.calibration_subset = {"vist": "vist_val_cal"}
+
+
+def test_scoring_refuses_stories_mixed_with_the_calibration_list(
+    tmp_path, story_dict, generated_dict, monkeypatch
+):
+    cfg, gens, _ = _setup(
+        tmp_path, story_dict, generated_dict, monkeypatch, {"s1": "A dog.", "s2": "It ran."}
+    )
+    _with_calibration_list(cfg, tmp_path, ["s1", "s9"])
+    with pytest.raises(ValueError, match=r"1 scored stories are in the calibration list"):
+        evaluate(cfg, [gens])
+
+
+def test_scoring_only_calibration_stories_warns(
+    tmp_path, story_dict, generated_dict, monkeypatch, caplog
+):
+    cfg, gens, _ = _setup(
+        tmp_path, story_dict, generated_dict, monkeypatch, {"s1": "A dog.", "s2": "It ran."}
+    )
+    _with_calibration_list(cfg, tmp_path, ["s1", "s2", "s3"])
+    with caplog.at_level("WARNING", logger="p13.eval.groovist"):
+        evaluate(cfg, [gens])
+    assert "never report these numbers" in caplog.text
+
+
+def test_scoring_needs_the_calibration_list(tmp_path, story_dict, generated_dict, monkeypatch):
+    cfg, gens, _ = _setup(tmp_path, story_dict, generated_dict, monkeypatch, {"s1": "A dog."})
+    cfg.data.splits_dir = str(tmp_path / "none")
+    with pytest.raises(FileNotFoundError, match="calibration id list"):
+        evaluate(cfg, [gens])
+
+
+def test_unrated_log_names_adapter_and_prompt(caplog):
+    rows = [
+        {"dataset": "vist", "model": "m", "adapter": None, "prompt_id": "P0", "rated": False},
+        {"dataset": "vist", "model": "m", "adapter": "a/b", "prompt_id": "P1", "rated": True},
+    ]
+    with caplog.at_level("INFO", logger="p13.eval.groovist"):
+        gv.log_unrated(rows)
+    assert "vist m adapter=- prompt=P0: 1 of 1" in caplog.text
+    assert "vist m adapter=a/b prompt=P1: 0 of 1" in caplog.text
+
+
 def test_threshold_config_needs_theta_and_every_setting():
     cfg = load_config(
         "configs/e0_zeroshot.yaml", [f"eval.groovist_threshold={_thresholds(vist=_entry(0.61))}"]
@@ -336,8 +385,6 @@ def _calibration_setup(tmp_path, story_dict, monkeypatch, overrides=()):
             f"data.jsonl_dir={tmp_path / 'processed'}",
             f"output.dir={tmp_path / 'outputs'}",
             "data.datasets=[vist]",
-            "data.subset=dev200",
-            "data.dev_subset_size=1",
             f"data.splits_dir={splits}",
             "eval.calibration_subset={vist: vist_val_cal}",
             *overrides,
@@ -401,17 +448,25 @@ def test_calibrate_on_train_needs_no_reported_set(tmp_path, story_dict, monkeypa
     assert report["n_stories"] == 2
 
 
-def test_calibrate_refuses_the_reported_set_and_test(tmp_path, story_dict, monkeypatch):
+def test_calibrate_ignores_the_configured_reported_set(tmp_path, story_dict, monkeypatch):
+    for override in ["data.subset=full", "data.subset=1010"]:
+        cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch, [override])
+        report = json.loads(gv.calibrate(cfg).read_text(encoding="utf-8"))["vist"]
+        assert report["n_stories"] == 3
+
+
+def test_calibrate_refuses_test_and_bad_lists(tmp_path, story_dict, monkeypatch):
     cases = [
-        ("data.subset=full", ValueError, r"3 of its stories are in the reported set"),
-        ("data.dev_subset_size=3", ValueError, "in the reported set"),
-        ("eval.calibration_subset={vist: vist_test_cal}", ValueError, "never calibrate on test"),
+        (
+            "eval.calibration_subset={vist: vist_test_cal}",
+            ValueError,
+            "never calibrate on the test split",
+        ),
+        ("eval.final_split={vist: val}", ValueError, r"vist val, eval.final_split"),
         ("eval.calibration_subset={vist: vist_val_none}", FileNotFoundError, "vist_val_none"),
         ("eval.calibration_subset={vist: dev200}", ValueError, "expected vist_<split>_<name>"),
         ("eval.calibration_subset={vwp: vwp_train_x}", ValueError, "no entry for vist"),
     ]
-    (tmp_path / "splits").mkdir()
-    (tmp_path / "splits" / "vist_val_dev3.txt").write_text("r3\nr9\n", encoding="utf-8")
     for override, error, message in cases:
         cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch, [override])
         with pytest.raises(error, match=message):

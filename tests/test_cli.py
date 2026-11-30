@@ -4,6 +4,7 @@ import json
 import pytest
 
 from p13 import cli
+from p13.common.config import ConfigError, load_config
 from p13.common.jsonl import write_jsonl
 from p13.common.schema import GeneratedStory, StoryRecord
 
@@ -84,6 +85,22 @@ def test_eval_refuses_test_split_by_default(tmp_path, story_dict, generated_dict
     with pytest.raises(ValueError, match="test split"):
         cli.eval_main(_eval_args(tmp_path, path, "length"))
     assert not list((tmp_path / "outputs").glob("*/scores.csv"))
+
+
+def test_eval_refuses_the_final_split_of_each_dataset(tmp_path, story_dict, generated_dict):
+    path = _write_one(tmp_path, story_dict, generated_dict, split="val")
+    args = [*_eval_args(tmp_path, path, "length"), "--set", "eval.final_split={vist: val}"]
+    with pytest.raises(ValueError, match=r"test split \(vist val, eval.final_split\)"):
+        cli.eval_main(args)
+    assert cli.eval_main([*args, "--set", "eval.allow_test=true"]) == 0
+
+
+def test_final_split_defaults_and_validation():
+    cfg = load_config("configs/e0_zeroshot.yaml")
+    assert cfg.eval.final_split == {"vist": "test", "vwp": "val", "aesop": "test"}
+    for bad in ["{vwp: dev}", "{coco: test}"]:
+        with pytest.raises(ConfigError, match="final_split"):
+            load_config("configs/e0_zeroshot.yaml", [f"eval.final_split={bad}"])
 
 
 def test_eval_scores_test_split_when_allowed(tmp_path, story_dict, generated_dict):

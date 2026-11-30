@@ -168,6 +168,9 @@ class EvalSection:
     bootstrap_samples: int = 1000
     ci_level: float = 0.95
     allow_test: bool = False
+    final_split: dict[str, str] = field(
+        default_factory=lambda: {"vist": "test", "vwp": "val", "aesop": "test"}
+    )
     device: Literal["auto", "cpu", "cuda", "mps"] = "auto"
     spacy_model: str = "en_core_web_trf"
     clip_model: str = "openai/clip-vit-base-patch32"
@@ -356,7 +359,7 @@ def _coerce(tp: Any, value: Any, where: str) -> Any:
 
 
 def _sanity_check(cfg: ExperimentConfig) -> None:
-    from p13.common.schema import DATASETS
+    from p13.common.schema import DATASETS, SPLITS
 
     bad = [d for d in cfg.data.datasets if d not in DATASETS]
     if bad:
@@ -365,10 +368,13 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("data.max_image_side must be > 0")
     if cfg.train.per_device_batch_size < 1 or cfg.train.grad_accum < 1:
         raise ConfigError("train.per_device_batch_size and train.grad_accum must be >= 1")
-    for key in ("groovist_threshold", "calibration_subset"):
+    for key in ("groovist_threshold", "calibration_subset", "final_split"):
         bad = [d for d in getattr(cfg.eval, key) if d not in DATASETS]
         if bad:
             raise ConfigError(f"eval.{key}: unknown dataset(s) {bad}; expected {list(DATASETS)}")
+    bad = {d: s for d, s in cfg.eval.final_split.items() if s not in SPLITS}
+    if bad:
+        raise ConfigError(f"eval.final_split: unknown split(s) {bad}; expected {list(SPLITS)}")
     if cfg.eval.regions_per_image < 0:
         raise ConfigError("eval.regions_per_image must be >= 0")
     if cfg.eval.rovist_c_batch_size < 1:

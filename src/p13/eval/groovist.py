@@ -46,7 +46,7 @@ import numpy as np
 from p13.common.config import ExperimentConfig
 from p13.common.jsonl import read_jsonl
 from p13.common.schema import GeneratedStory, StoryRecord
-from p13.common.subset import read_ids, subset_path
+from p13.common.subset import read_ids
 
 log = logging.getLogger(__name__)
 
@@ -208,6 +208,7 @@ def _score_group(
             f"groovist needs eval.groovist_threshold for {missing}: run "
             "p13-eval --calibrate-groovist and paste the line it prints into the config"
         )
+    check_calibration_overlap(gens, cfg)
     mismatches = {d: settings_mismatches(cfg, d) for d in datasets}
     check_mismatches(mismatches, cfg.eval.ignore_threshold_mismatch)
     backend = load_backend(cfg)
@@ -230,16 +231,20 @@ def _score_group(
 
 def log_unrated(rows: list[dict[str, Any]]) -> None:
     """Log the share of unrated phrases per dataset and system (high = real words missed)."""
-    counts: dict[tuple[str, str], list[int]] = {}
+    counts: dict[tuple[str, str, str, str], list[int]] = {}
     for row in rows:
-        c = counts.setdefault((row["dataset"], row["model"]), [0, 0])
+        key = (row["dataset"], row["model"], row["adapter"] or "-", row["prompt_id"])
+        c = counts.setdefault(key, [0, 0])
         c[0] += not row["rated"]
         c[1] += 1
-    for (dataset, model), (unrated, total) in sorted(counts.items()):
+    for (dataset, model, adapter, prompt_id), (unrated, total) in sorted(counts.items()):
         log.info(
-            "groovist %s %s: %d of %d phrases unrated (%.1f%%), left out of the score",
+            "groovist %s %s adapter=%s prompt=%s: %d of %d phrases unrated (%.1f%%), "
+            "left out of the score",
             dataset,
             model,
+            adapter,
+            prompt_id,
             unrated,
             total,
             100 * unrated / total,
@@ -435,13 +440,10 @@ def calibrate_dataset(
     }
 
 
-def calibration_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
-    """Human stories of ``eval.calibration_subset[dataset]``, e.g. ``vwp_train_dev200``: the
+def calibration_list(cfg: ExperimentConfig, dataset: str) -> tuple[str, Path]:
+    """Split and path of ``eval.calibration_subset[dataset]``, e.g. ``vwp_train_dev200``: the
     id list ``<data.splits_dir>/<name>.txt`` of stories in ``<dataset>_<split>.jsonl``.
-
-    Refuses the test split and any id that is also in the reported set (``data.split`` with
-    ``data.subset``), so θ is never fixed on stories the results are reported on.
-    """
+    Refuses the dataset's test split (``eval.final_split``) and a missing list."""
     name = cfg.eval.calibration_subset.get(dataset)
     if name is None:
         raise ValueError(f"eval.calibration_subset has no entry for {dataset}")
@@ -451,35 +453,54 @@ def calibration_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRec
             f"eval.calibration_subset.{dataset}={name!r}: expected {dataset}_<split>_<name>"
         )
     split = match.group(1)
-    if split == "test":
-        raise ValueError(f"eval.calibration_subset.{dataset}={name!r}: never calibrate on test")
+    if split == cfg.eval.final_split.get(dataset, "test"):
+        raise ValueError(
+            f"eval.calibration_subset.{dataset}={name!r}: never calibrate on the test split "
+            f"({dataset} {split}, eval.final_split)"
+        )
     ids_path = Path(cfg.data.splits_dir) / f"{name}.txt"
     if not ids_path.is_file():
         raise FileNotFoundError(
             f"{ids_path} not found: the calibration id list of {dataset} must be created "
             "(and held out from the LoRA training pool) first"
         )
-    refs = _select(_load_references(cfg, dataset, split), ids_path)
-    if split == cfg.data.split:
-        reported = {r.id for r in eval_references(cfg, dataset)}
-        overlap = sorted(reported.intersection(r.id for r in refs))
-        if overlap:
-            raise ValueError(
-                f"eval.calibration_subset.{dataset}={name!r}: {len(overlap)} of its stories are "
-                f"in the reported set ({dataset} {cfg.data.split}, data.subset="
-                f"{cfg.data.subset}; e.g. {overlap[0]}): calibrate on a held-out set"
+    return split, ids_path
+
+
+def calibration_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
+    """Human stories of the calibration list of ``dataset`` (see :func:`calibration_list`).
+    Overlap with the reported stories is checked when they are scored
+    (:func:`check_calibration_overlap`), not here: calibration scores no generated stories."""
+    split, ids_path = calibration_list(cfg, dataset)
+    return _select(_load_references(cfg, dataset, split), ids_path)
+
+
+def check_calibration_overlap(gens: list[GeneratedStory], cfg: ExperimentConfig) -> None:
+    """Stop if scored stories mix calibration stories with others, so θ is never fixed on
+    part of a reported set. Scoring only calibration stories (dev prompt tuning on the
+    calibration list) is allowed with a warning: those numbers are never reported."""
+    for dataset in sorted({g.dataset for g in gens}):
+        split, ids_path = calibration_list(cfg, dataset)
+        calibration = set(read_ids(ids_path))
+        scored = {g.id for g in gens if g.dataset == dataset and g.split == split}
+        overlap = sorted(scored & calibration)
+        if not overlap:
+            continue
+        if scored <= calibration:
+            log.warning(
+                "groovist %s %s: all %d scored stories are in the calibration list %s; "
+                "fine for dev tuning, never report these numbers",
+                dataset,
+                split,
+                len(scored),
+                ids_path.name,
             )
-    return refs
-
-
-def eval_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
-    refs = _load_references(cfg, dataset, cfg.data.split)
-    if cfg.data.subset != "dev200":
-        return refs
-    ids_path = subset_path(cfg.data.splits_dir, dataset, cfg.data.split, cfg.data.dev_subset_size)
-    if not ids_path.is_file():
-        raise FileNotFoundError(f"{ids_path} not found: use --set data.subset=full")
-    return _select(refs, ids_path)
+            continue
+        raise ValueError(
+            f"groovist {dataset} {split}: {len(overlap)} scored stories are in the calibration "
+            f"list {ids_path.name} (e.g. {overlap[0]}) next to {len(scored - calibration)} "
+            "others: score a set held out from calibration"
+        )
 
 
 def _load_references(cfg: ExperimentConfig, dataset: str, split: str) -> list[StoryRecord]:

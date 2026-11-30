@@ -302,7 +302,8 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
        for grouping, never to compute a score.
     3. Load the cleaned references from ``<jsonl_dir>/<dataset>_<split>.jsonl``. A story
        without a reference is an error: eval must never quietly run on fewer stories.
-       The test split is refused unless ``eval.allow_test`` is true (final numbers only).
+       The final split of a dataset (``eval.final_split``: VIST test, VWP val, AESOP test)
+       is refused unless ``eval.allow_test`` is true (final numbers only).
        With ``with_human``, add the human baseline (:func:`human_stories`): one
        ``model="human"`` group per dataset split, covering every story id of the model
        groups there. The story files must then not contain ``model="human"`` stories.
@@ -337,10 +338,13 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
     corpus_names = [n for n in names if n in CORPUS_METRICS]
     groups = _group_stories(story_files)
     dataset_splits = {g[3:] for g in groups}
-    if not cfg.eval.allow_test and any(split == "test" for _, split in dataset_splits):
+    final = sorted(
+        f"{d} {s}" for d, s in dataset_splits if s == cfg.eval.final_split.get(d, "test")
+    )
+    if final and not cfg.eval.allow_test:
         raise ValueError(
-            "refusing to score the test split: it stays untouched until the final numbers "
-            "(set eval.allow_test=true for those)"
+            f"refusing to score the test split ({', '.join(final)}, eval.final_split): it stays "
+            "untouched until the final numbers (set eval.allow_test=true for those)"
         )
     refs = _load_refs(Path(cfg.data.jsonl_dir), dataset_splits)
     for group, gens in groups.items():
