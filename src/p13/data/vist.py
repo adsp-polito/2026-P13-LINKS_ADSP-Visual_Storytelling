@@ -40,11 +40,15 @@ from p13.common.schema import MAX_IMAGES, MIN_IMAGES, StoryRecord
 from p13.common.subset import (
     groups_path,
     sample_ids,
-    subset_file,
     subset_path,
     write_groups,
 )
-from p13.data.id_lists import ensure_id_list, one_per_group
+from p13.data.id_lists import (
+    check_committed_lists,
+    ensure_count_list,
+    ensure_id_list,
+    one_per_group,
+)
 from p13.data.images import find_image, is_valid_image, resize_long_side
 from p13.data.text import detokenize
 
@@ -248,12 +252,17 @@ def _write_id_lists(
       albums, for prompt tuning.
     * test: ``vist_test_<n>``, one story per album (n = 1010 on our images): the final
       test list. The 5 stories of an album use photos of the same event; one is enough.
+      An existing ``vist_test_<n>`` is kept, never replaced by one with another size.
     * train: no list.
+
+    Every committed list of the split is checked first: raises if a listed story was not
+    built (e.g. one of its images is missing or broken).
     """
+    built = {r.id for r in records}
+    check_committed_lists(cfg.data.splits_dir, "vist", split, built, drops)
     if split not in ("val", "test"):
         return
     seed = cfg.experiment.seed
-    built = {r.id for r in records}
     per_album = one_per_group(built, album_of, seed)
     if split == "val":
         size = cfg.data.dev_subset_size
@@ -263,8 +272,7 @@ def _write_id_lists(
         ensure_id_list(path, sample_ids(per_album, size, seed), built, drops)
     else:
         ids = sorted(per_album, key=lambda i: (len(i), i))
-        path = subset_file(cfg.data.splits_dir, "vist", "test", str(len(ids)))
-        ensure_id_list(path, ids, built, drops)
+        ensure_count_list(cfg.data.splits_dir, "vist", "test", ids, built, drops)
 
 
 def prepare(cfg: ExperimentConfig, split: str) -> Path:

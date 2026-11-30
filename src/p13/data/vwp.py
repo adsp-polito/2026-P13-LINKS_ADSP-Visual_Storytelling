@@ -47,11 +47,15 @@ from p13.common.schema import MAX_IMAGES, MIN_IMAGES, StoryRecord
 from p13.common.subset import (
     groups_path,
     sample_ids,
-    subset_file,
     subset_path,
     write_groups,
 )
-from p13.data.id_lists import ensure_id_list, one_per_group
+from p13.data.id_lists import (
+    check_committed_lists,
+    ensure_count_list,
+    ensure_id_list,
+    one_per_group,
+)
 from p13.data.images import find_image, is_valid_image, resize_long_side
 from p13.data.text import detokenize
 
@@ -454,9 +458,14 @@ def _write_id_lists(
       scene, for prompt tuning (VWP val is our test set, so dev comes from train).
     * val: ``vwp_val_<n>``, one story per image sequence (n = 791 on VWP v2.1): the final
       test list. Several writers often told a story about the same shots; one is enough.
+      An existing ``vwp_val_<n>`` is kept, never replaced by one with another size.
+
+    Every committed list of the split is checked first: raises if a listed story was not
+    built (e.g. one of its images is missing or broken).
     """
     seed = cfg.experiment.seed
     built = {r.id for r in records}
+    check_committed_lists(cfg.data.splits_dir, "vwp", split, built, drops)
     if split == "train":
         size = cfg.data.dev_subset_size
         per_scene = one_per_group(built, scene_of, seed)
@@ -467,8 +476,7 @@ def _write_id_lists(
     else:
         sequence_of = {r.id: "\n".join(r.images) for r in records}
         ids = sorted(one_per_group(built, sequence_of, seed), key=lambda i: (len(i), i))
-        path = subset_file(cfg.data.splits_dir, "vwp", "val", str(len(ids)))
-        ensure_id_list(path, ids, built, drops)
+        ensure_count_list(cfg.data.splits_dir, "vwp", "val", ids, built, drops)
 
 
 def prepare(cfg: ExperimentConfig, split: str) -> Path:

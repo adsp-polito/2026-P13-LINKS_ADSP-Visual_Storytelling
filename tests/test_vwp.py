@@ -553,6 +553,21 @@ def test_prepare_fails_if_committed_ids_are_not_built(tmp_path):
         prepare(_cfg(tmp_path), "val")
 
 
+def test_prepare_checks_the_committed_test_list_when_an_image_breaks(tmp_path):
+    # Review case (#21): a broken image removes an image sequence, so this run would name
+    # the list vwp_val_3. The committed vwp_val_4 must still be checked, and no new list
+    # may be written.
+    _write_split(tmp_path, "val")
+    cfg = _cfg(tmp_path)
+    prepare(cfg, "val")  # writes vwp_val_4.txt
+    raw_images = tmp_path / "raw" / "vwp" / "images" / "val"
+    (raw_images / f"{_sid(8)}.jpg").write_bytes(b"not an image")  # shot 8: only story "3"
+
+    with pytest.raises(RuntimeError, match="not built here"):
+        prepare(cfg, "val")
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_val_4.txt"]
+
+
 def test_prepare_keeps_old_jsonl_when_nothing_is_built(tmp_path):
     _write_split(tmp_path, "val")
     out = tmp_path / "processed" / "vwp_val.jsonl"

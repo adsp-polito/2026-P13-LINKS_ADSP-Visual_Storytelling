@@ -296,6 +296,20 @@ def test_prepare_test_writes_one_story_per_album(tmp_path):
     assert test_list.read_text(encoding="utf-8") == first
 
 
+def test_prepare_checks_the_committed_test_list_when_an_album_is_lost(tmp_path):
+    # A broken image removes album a2's only story, so this run would name the list
+    # vist_test_1. The committed vist_test_2 must still be checked, and no new list written.
+    _write_split(tmp_path, "test")
+    cfg = _cfg(tmp_path)
+    prepare(cfg, "test")  # writes vist_test_2.txt
+    raw_images = tmp_path / "raw" / "vist" / "images" / "test"
+    (raw_images / f"{_STORIES['s3'][0]}.jpg").write_bytes(b"not an image")
+
+    with pytest.raises(RuntimeError, match="not built here"):
+        prepare(cfg, "test")
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vist_test_2.txt"]
+
+
 def test_prepare_train_writes_no_dev_ids(tmp_path):
     _write_split(tmp_path, "train")
 
