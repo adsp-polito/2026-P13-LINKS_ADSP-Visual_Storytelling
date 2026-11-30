@@ -161,6 +161,13 @@ class EvalSection:
     dtype: Literal["float32", "float16", "bfloat16"] = "float32"
     concreteness_file: str = "data/raw/concreteness/brysbaert2014.tsv"
     groovist_threshold: dict[str, GroovistThreshold] = field(default_factory=dict)
+    calibration_subset: dict[str, str] = field(
+        default_factory=lambda: {
+            "vist": "vist_val_dev200",
+            "vwp": "vwp_train_dev200",
+            "aesop": "aesop_train_dev200",
+        }
+    )
     ignore_threshold_mismatch: bool = False
 
 
@@ -327,11 +334,10 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("data.max_image_side must be > 0")
     if cfg.train.per_device_batch_size < 1 or cfg.train.grad_accum < 1:
         raise ConfigError("train.per_device_batch_size and train.grad_accum must be >= 1")
-    bad = [d for d in cfg.eval.groovist_threshold if d not in DATASETS]
-    if bad:
-        raise ConfigError(
-            f"eval.groovist_threshold: unknown dataset(s) {bad}; expected {list(DATASETS)}"
-        )
+    for key in ("groovist_threshold", "calibration_subset"):
+        bad = [d for d in getattr(cfg.eval, key) if d not in DATASETS]
+        if bad:
+            raise ConfigError(f"eval.{key}: unknown dataset(s) {bad}; expected {list(DATASETS)}")
     if cfg.eval.regions_per_image < 0:
         raise ConfigError("eval.regions_per_image must be >= 0")
     if cfg.hub.push_adapter and not cfg.hub.repo_id:

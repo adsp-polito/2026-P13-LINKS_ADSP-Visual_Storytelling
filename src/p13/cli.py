@@ -137,7 +137,7 @@ def eval_main(argv: list[str] | None = None) -> int:
     what.add_argument(
         "--calibrate-groovist",
         action="store_true",
-        help="fix eval.groovist_threshold per dataset from the reference stories and exit",
+        help="fix eval.groovist_threshold per dataset on eval.calibration_subset and exit",
     )
     p.add_argument(
         "--with-human",

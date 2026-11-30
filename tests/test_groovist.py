@@ -312,7 +312,13 @@ def _calibration_setup(tmp_path, story_dict, monkeypatch, overrides=()):
         _ref(story_dict, "r2", "A cat.", imgs["b"]),
         _ref(story_dict, "r3", "It ran.", imgs["c"]),
     ]
-    write_jsonl(tmp_path / "processed" / "vist_val.jsonl", refs)
+    write_jsonl(
+        tmp_path / "processed" / "vist_val.jsonl", [*refs, _ref(story_dict, "r9", "x", imgs["c"])]
+    )
+    splits = tmp_path / "splits"
+    splits.mkdir(exist_ok=True)
+    (splits / "vist_val_cal.txt").write_text("r1\nr2\nr3\n", encoding="utf-8")
+    (splits / "vist_val_dev1.txt").write_text("r9\n", encoding="utf-8")
     backend = FakeBackend(
         chunks={"A dog.": [_tok("a dog")], "A cat.": [_tok("a cat")], "It ran.": []},
         texts={"a dog": [1.0, 0.0], "a cat": [0.0, 1.0]},
@@ -330,7 +336,10 @@ def _calibration_setup(tmp_path, story_dict, monkeypatch, overrides=()):
             f"data.jsonl_dir={tmp_path / 'processed'}",
             f"output.dir={tmp_path / 'outputs'}",
             "data.datasets=[vist]",
-            "data.subset=full",
+            "data.subset=dev200",
+            "data.dev_subset_size=1",
+            f"data.splits_dir={splits}",
+            "eval.calibration_subset={vist: vist_val_cal}",
             *overrides,
         ],
     )
@@ -348,6 +357,7 @@ def test_calibrate_sets_theta_to_mean_reference_alignment_and_checks_mismatch(
     assert report["other_mean_score"] == pytest.approx((math.tanh(-2.5) + math.tanh(-0.5)) / 2)
     assert report["own_wins_share"] == 1.0
     assert report["settings"] == {**gv.current_settings(cfg), "device": "cpu"}
+    assert report["calibration_subset"] == "vist_val_cal"
 
 
 def test_calibration_theta_uses_only_rated_phrases(tmp_path, story_dict, monkeypatch):
@@ -369,27 +379,48 @@ def test_calibration_line_pastes_back_into_the_config(tmp_path, story_dict, monk
     assert gv.settings_mismatches(pasted, "vist") == []
 
 
-def test_calibrate_uses_the_dev_subset_ids(tmp_path, story_dict, monkeypatch):
+def test_calibrate_uses_only_the_calibration_ids(tmp_path, story_dict, monkeypatch):
     (tmp_path / "splits").mkdir()
-    (tmp_path / "splits" / "vist_val_dev200.txt").write_text("r1\nr3\n", encoding="utf-8")
+    (tmp_path / "splits" / "vist_val_two.txt").write_text("r1\nr3\n", encoding="utf-8")
     cfg, _ = _calibration_setup(
-        tmp_path,
-        story_dict,
-        monkeypatch,
-        ["data.subset=dev200", f"data.splits_dir={tmp_path / 'splits'}"],
+        tmp_path, story_dict, monkeypatch, ["eval.calibration_subset={vist: vist_val_two}"]
     )
     report = json.loads(gv.calibrate(cfg).read_text(encoding="utf-8"))["vist"]
     assert (report["n_stories"], report["n_phrases"]) == (2, 1)
     assert report["theta"] == pytest.approx(2.5)
 
 
-def test_calibrate_refuses_test_split_and_missing_references(tmp_path, story_dict, monkeypatch):
-    cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch, ["data.split=test"])
-    with pytest.raises(ValueError, match="never on the test split"):
-        gv.calibrate(cfg)
-    cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch, ["data.datasets=[vwp]"])
-    with pytest.raises(FileNotFoundError, match=r"vwp_val\.jsonl"):
-        gv.calibrate(cfg)
+def test_calibrate_on_train_needs_no_reported_set(tmp_path, story_dict, monkeypatch):
+    cfg, refs = _calibration_setup(
+        tmp_path, story_dict, monkeypatch, ["eval.calibration_subset={vist: vist_train_cal}"]
+    )
+    write_jsonl(tmp_path / "processed" / "vist_train.jsonl", refs)
+    (tmp_path / "splits" / "vist_train_cal.txt").write_text("r1\nr2\n", encoding="utf-8")
+    (tmp_path / "processed" / "vist_val.jsonl").unlink()
+    report = json.loads(gv.calibrate(cfg).read_text(encoding="utf-8"))["vist"]
+    assert report["n_stories"] == 2
+
+
+def test_calibrate_refuses_the_reported_set_and_test(tmp_path, story_dict, monkeypatch):
+    cases = [
+        ("data.subset=full", ValueError, r"3 of its stories are in the reported set"),
+        ("data.dev_subset_size=3", ValueError, "in the reported set"),
+        ("eval.calibration_subset={vist: vist_test_cal}", ValueError, "never calibrate on test"),
+        ("eval.calibration_subset={vist: vist_val_none}", FileNotFoundError, "vist_val_none"),
+        ("eval.calibration_subset={vist: dev200}", ValueError, "expected vist_<split>_<name>"),
+        ("eval.calibration_subset={vwp: vwp_train_x}", ValueError, "no entry for vist"),
+    ]
+    (tmp_path / "splits").mkdir()
+    (tmp_path / "splits" / "vist_val_dev3.txt").write_text("r3\nr9\n", encoding="utf-8")
+    for override, error, message in cases:
+        cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch, [override])
+        with pytest.raises(error, match=message):
+            gv.calibrate(cfg)
+
+
+def test_calibration_subset_rejects_unknown_datasets():
+    with pytest.raises(ConfigError, match="calibration_subset"):
+        load_config("configs/e0_zeroshot.yaml", ["eval.calibration_subset={coco: coco_val_x}"])
 
 
 def test_mismatch_partner_shares_no_image(story_dict):

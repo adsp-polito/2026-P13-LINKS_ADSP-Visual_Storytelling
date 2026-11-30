@@ -346,22 +346,23 @@ CALIBRATION_FILE = "groovist_threshold.json"
 def calibrate(cfg: ExperimentConfig) -> Path:
     """Fix θ per dataset from the reference stories and check that GROOViST sees grounding.
 
-    For every dataset in ``data.datasets`` on ``data.split`` (the eval set: the dev subset
-    if ``data.subset`` is ``dev200``), θ = mean alignment (2.5 · max cosine) of all rated noun
-    phrases of the reference stories (the phrases GROOViST scores). Check: each reference
+    For every dataset in ``data.datasets``, on the human stories of its calibration set
+    (``eval.calibration_subset``, an id list in ``data.splits_dir``, held out from the reported
+    set), θ = mean alignment (2.5 · max cosine) of all rated noun phrases (the phrases
+    GROOViST scores). Check: each reference
     story is also aligned with the images of the next story (sorted by id) that shares no
     image with it (for VWP: no movie); its own images should score clearly higher. Writes
     ``<run_dir>/groovist_threshold.json`` and logs the ``eval.groovist_threshold`` value to
     put in the config.
     """
-    if cfg.data.split == "test":
-        raise ValueError("calibrate GROOViST on val, never on the test split")
+    refs = {dataset: calibration_references(cfg, dataset) for dataset in cfg.data.datasets}
     backend = load_backend(cfg)
     lexicon = load_lexicon(cfg.eval.concreteness_file)
     settings = {**current_settings(cfg), "device": backend.device}
     report = {
         dataset: {
-            **calibrate_dataset(eval_references(cfg, dataset), backend, lexicon),
+            **calibrate_dataset(refs[dataset], backend, lexicon),
+            "calibration_subset": cfg.eval.calibration_subset[dataset],
             "settings": settings,
         }
         for dataset in cfg.data.datasets
@@ -371,9 +372,10 @@ def calibrate(cfg: ExperimentConfig) -> Path:
     out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for dataset, r in report.items():
         log.info(
-            "groovist %s: θ=%.4f from %d rated phrases in %d stories (%.1f%% of phrases "
-            "unrated); own images %.3f vs other %.3f (own wins %.0f%% of %d stories)",
+            "groovist %s on %s: θ=%.4f from %d rated phrases in %d stories (%.1f%% of "
+            "phrases unrated); own images %.3f vs other %.3f (own wins %.0f%% of %d stories)",
             dataset,
+            r["calibration_subset"],
             r["theta"],
             r["n_phrases"],
             r["n_stories"],
@@ -433,24 +435,71 @@ def calibrate_dataset(
     }
 
 
-def eval_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
-    path = Path(cfg.data.jsonl_dir) / f"{dataset}_{cfg.data.split}.jsonl"
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"{path} not found: the reference stories of {dataset} are needed "
-            "(run p13-prepare, or limit data.datasets)"
+def calibration_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
+    """Human stories of ``eval.calibration_subset[dataset]``, e.g. ``vwp_train_dev200``: the
+    id list ``<data.splits_dir>/<name>.txt`` of stories in ``<dataset>_<split>.jsonl``.
+
+    Refuses the test split and any id that is also in the reported set (``data.split`` with
+    ``data.subset``), so θ is never fixed on stories the results are reported on.
+    """
+    name = cfg.eval.calibration_subset.get(dataset)
+    if name is None:
+        raise ValueError(f"eval.calibration_subset has no entry for {dataset}")
+    match = re.fullmatch(rf"{dataset}_(train|val|test)_\w+", name)
+    if match is None:
+        raise ValueError(
+            f"eval.calibration_subset.{dataset}={name!r}: expected {dataset}_<split>_<name>"
         )
-    refs = read_jsonl(path, StoryRecord)
+    split = match.group(1)
+    if split == "test":
+        raise ValueError(f"eval.calibration_subset.{dataset}={name!r}: never calibrate on test")
+    ids_path = Path(cfg.data.splits_dir) / f"{name}.txt"
+    if not ids_path.is_file():
+        raise FileNotFoundError(
+            f"{ids_path} not found: the calibration id list of {dataset} must be created "
+            "(and held out from the LoRA training pool) first"
+        )
+    refs = _select(_load_references(cfg, dataset, split), ids_path)
+    if split == cfg.data.split:
+        reported = {r.id for r in eval_references(cfg, dataset)}
+        overlap = sorted(reported.intersection(r.id for r in refs))
+        if overlap:
+            raise ValueError(
+                f"eval.calibration_subset.{dataset}={name!r}: {len(overlap)} of its stories are "
+                f"in the reported set ({dataset} {cfg.data.split}, data.subset="
+                f"{cfg.data.subset}; e.g. {overlap[0]}): calibrate on a held-out set"
+            )
+    return refs
+
+
+def eval_references(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
+    refs = _load_references(cfg, dataset, cfg.data.split)
     if cfg.data.subset != "dev200":
         return refs
     ids_path = subset_path(cfg.data.splits_dir, dataset, cfg.data.split, cfg.data.dev_subset_size)
     if not ids_path.is_file():
         raise FileNotFoundError(f"{ids_path} not found: use --set data.subset=full")
+    return _select(refs, ids_path)
+
+
+def _load_references(cfg: ExperimentConfig, dataset: str, split: str) -> list[StoryRecord]:
+    path = Path(cfg.data.jsonl_dir) / f"{dataset}_{split}.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} not found: the reference stories of {dataset} are needed "
+            "(run p13-prepare, or limit data.datasets)"
+        )
+    return read_jsonl(path, StoryRecord)
+
+
+def _select(refs: list[StoryRecord], ids_path: Path) -> list[StoryRecord]:
     by_id = {r.id: r for r in refs}
     ids = read_ids(ids_path)
     missing = [i for i in ids if i not in by_id]
     if missing:
-        raise ValueError(f"{ids_path}: {len(missing)} ids not in {path} (e.g. {missing[0]})")
+        raise ValueError(
+            f"{ids_path}: {len(missing)} ids not in the references (e.g. {missing[0]})"
+        )
     return [by_id[i] for i in ids]
 
 
