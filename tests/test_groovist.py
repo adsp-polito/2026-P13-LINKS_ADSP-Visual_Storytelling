@@ -82,7 +82,7 @@ def test_select_phrases_drops_single_pronouns_and_repeats():
     assert kept == ["the dog", "his ball"]
 
 
-def test_concreteness_is_the_head_noun_with_lemma_then_default_fallback():
+def test_concreteness_is_the_head_noun_with_lemma_else_unrated():
     lexicon = {"the": 1.5, "his": 3.1, "big": 3.7, "dog": 4.5}
     the_big_dogs = [
         ("the", "the", "DET", False),
@@ -91,9 +91,10 @@ def test_concreteness_is_the_head_noun_with_lemma_then_default_fallback():
     ]
     assert gv.concreteness(the_big_dogs, lexicon) == 4.5
     assert gv.concreteness([("dog", "dog", "NOUN", True)], lexicon) == 4.5
-    assert gv.concreteness(
-        [("his", "his", "PRON", False), ("zzz", "zzz", "NOUN", True)], lexicon
-    ) == (gv.DEFAULT_WEIGHT)
+    assert (
+        gv.concreteness([("his", "his", "PRON", False), ("zzz", "zzz", "NOUN", True)], lexicon)
+        is None
+    )
     assert (
         gv.concreteness([("the", "the", "DET", False), ("dog", "dog", "NOUN", False)], lexicon)
         == 4.5
@@ -124,6 +125,14 @@ def test_raw_score_is_the_mean_before_tanh_and_grounded_share_counts_theta():
 
 def test_story_without_phrases_gets_no_score():
     assert math.isnan(gv.story_score([], THETA))
+
+
+def test_unrated_phrases_are_left_out_of_every_column():
+    rated = [gv.Phrase("a", 2.0, 0.8), gv.Phrase("b", 4.0, 0.5)]
+    names = [gv.Phrase("maria", None, 0.1), gv.Phrase("john", None, 0.9)]
+    for fn in (gv.raw_score, gv.story_score, gv.grounded_share):
+        assert fn(rated + names, THETA) == pytest.approx(fn(rated, THETA))
+        assert math.isnan(fn(names, THETA))
 
 
 def test_alignment_is_scaled_max_over_all_regions_of_all_images():
@@ -268,7 +277,7 @@ def test_evaluate_writes_one_row_per_phrase_and_replaces_it_each_run(
     row = rows[0]
     assert (row["id"], row["phrase"], row["grounded"]) == ("s1", "a dog", True)
     assert row["model"] == generated_dict["model"] and row["adapter"] is None
-    assert row["weight"] == 5.0
+    assert row["rated"] is True and row["weight"] == 5.0
     assert row["alignment"] == pytest.approx(0.8)
     assert row["value"] == pytest.approx(4.0)
 
@@ -313,7 +322,7 @@ def _calibration_setup(tmp_path, story_dict, monkeypatch, overrides=()):
         },
     )
     monkeypatch.setattr(gv, "load_backend", lambda cfg: backend)
-    monkeypatch.setattr(gv, "load_lexicon", lambda path: {})
+    monkeypatch.setattr(gv, "load_lexicon", lambda path: {"dog": 1.0, "cat": 1.0})
     cfg = load_config(
         "configs/e0_zeroshot.yaml",
         [
@@ -338,6 +347,14 @@ def test_calibrate_sets_theta_to_mean_reference_alignment_and_checks_mismatch(
     assert report["other_mean_score"] == pytest.approx((math.tanh(-2.5) + math.tanh(-0.5)) / 2)
     assert report["own_wins_share"] == 1.0
     assert report["settings"] == {**gv.current_settings(cfg), "device": "cpu"}
+
+
+def test_calibration_theta_uses_only_rated_phrases(tmp_path, story_dict, monkeypatch):
+    cfg, _ = _calibration_setup(tmp_path, story_dict, monkeypatch)
+    monkeypatch.setattr(gv, "load_lexicon", lambda path: {"dog": 1.0})
+    report = json.loads(gv.calibrate(cfg).read_text(encoding="utf-8"))["vist"]
+    assert report["theta"] == pytest.approx(2.5)
+    assert (report["n_phrases"], report["n_unrated"], report["unrated_share"]) == (1, 1, 0.5)
 
 
 def test_calibration_line_pastes_back_into_the_config(tmp_path, story_dict, monkeypatch):

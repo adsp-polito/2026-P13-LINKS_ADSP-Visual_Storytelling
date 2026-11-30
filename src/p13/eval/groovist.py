@@ -11,17 +11,20 @@ Clean reimplementation of https://github.com/akskuchi/groovist with our own regi
 4. Penalty: alignment ``a`` stays ``a`` if ``a >= θ`` and becomes ``a − θ`` otherwise, with
    θ fixed per dataset (``eval.groovist_threshold``).
 5. Concreteness: each phrase is weighted by the Brysbaert concreteness of its head noun
-   (spaCy ``chunk.root``: the word, else its lemma, else 1.0). The authors average every word,
-   so "the dog" weighed less than "dogs"; the head alone removes that style effect.
-6. Story score = tanh(mean over phrases of weight · penalised alignment), in (−1, 1).
-   A story without noun phrases gets no score.
+   (spaCy ``chunk.root``: the word, else its lemma). The authors average every word, so
+   "the dog" weighed less than "dogs"; the head alone removes that style effect. A phrase
+   whose head is in neither form in the list (mostly names: "maria", "rome") is unrated and
+   left out of the score and of θ; with a default weight an invented name matched to a person
+   box would count as grounded, and a mildly negative name would lift a badly grounded mean.
+6. Story score = tanh(mean over rated phrases of weight · penalised alignment), in (−1, 1).
+   A story without rated noun phrases gets no score.
 
 Two extra columns from the same phrases: ``groovist_raw`` (the mean before tanh; tanh squeezes
 well-grounded stories together near 1) and ``groovist_grounded_share`` (share of phrases whose
 alignment reaches θ).
 
 Every phrase of every scored story is also written to ``<run_dir>/groovist_phrases.jsonl``
-for error analysis.
+for error analysis, unrated ones included (``rated: false``, ``value: null``).
 """
 
 from __future__ import annotations
@@ -47,7 +50,6 @@ from p13.common.subset import read_ids, subset_path
 log = logging.getLogger(__name__)
 
 SCALE = 2.5
-DEFAULT_WEIGHT = 1.0
 NMS_IOU = 0.5
 PHRASES_FILE = "groovist_phrases.jsonl"
 PLACEHOLDERS = {
@@ -63,8 +65,12 @@ Token = tuple[str, str, str, bool]
 @dataclass(frozen=True)
 class Phrase:
     text: str
-    weight: float
+    weight: float | None
     alignment: float
+
+    @property
+    def rated(self) -> bool:
+        return self.weight is not None
 
 
 class Backend(Protocol):
@@ -98,14 +104,14 @@ def select_phrases(chunks: list[list[Token]]) -> list[list[Token]]:
     return kept
 
 
-def concreteness(chunk: list[Token], lexicon: dict[str, float]) -> float:
-    """Rating of the chunk's head noun: the word, else its lemma, else ``DEFAULT_WEIGHT``.
+def concreteness(chunk: list[Token], lexicon: dict[str, float]) -> float | None:
+    """Rating of the chunk's head noun: the word, else its lemma, else ``None`` (unrated).
 
     Only the head counts, so articles and possessives ("the", "his") don't change the weight.
     """
     heads = [t for t in chunk if t[3]] or chunk[-1:]
     word, lemma, _, _ = heads[0]
-    return lexicon.get(word, lexicon.get(lemma, DEFAULT_WEIGHT))
+    return lexicon.get(word, lexicon.get(lemma))
 
 
 def _phrase_text(chunk: list[Token]) -> str:
@@ -122,12 +128,14 @@ def penalise(alignment: float, theta: float) -> float:
     return alignment if alignment >= theta else alignment - theta
 
 
+def rated(phrases: list[Phrase]) -> list[Phrase]:
+    return [p for p in phrases if p.rated]
+
+
 def raw_score(phrases: list[Phrase], theta: float) -> float:
-    """Mean of weight · penalised alignment over the phrases (GROOViST before tanh)."""
-    if not phrases:
-        return math.nan
-    values = [p.weight * penalise(p.alignment, theta) for p in phrases]
-    return sum(values) / len(values)
+    """Mean of weight · penalised alignment over the rated phrases (GROOViST before tanh)."""
+    values = [p.weight * penalise(p.alignment, theta) for p in rated(phrases)]
+    return sum(values) / len(values) if values else math.nan
 
 
 def story_score(phrases: list[Phrase], theta: float) -> float:
@@ -135,10 +143,9 @@ def story_score(phrases: list[Phrase], theta: float) -> float:
 
 
 def grounded_share(phrases: list[Phrase], theta: float) -> float:
-    """Share of phrases whose alignment reaches θ."""
-    if not phrases:
-        return math.nan
-    return sum(p.alignment >= theta for p in phrases) / len(phrases)
+    """Share of rated phrases whose alignment reaches θ."""
+    kept = rated(phrases)
+    return sum(p.alignment >= theta for p in kept) / len(kept) if kept else math.nan
 
 
 def story_phrases(
@@ -216,7 +223,26 @@ def _score_group(
                 out[name][g.key] = value
         rows.extend(phrase_rows(g, phrases, theta))
     append_phrase_rows(cfg.run_dir / PHRASES_FILE, rows)
+    log_unrated(rows)
     return out
+
+
+def log_unrated(rows: list[dict[str, Any]]) -> None:
+    """Log the share of unrated phrases per dataset and system (high = real words missed)."""
+    counts: dict[tuple[str, str], list[int]] = {}
+    for row in rows:
+        c = counts.setdefault((row["dataset"], row["model"]), [0, 0])
+        c[0] += not row["rated"]
+        c[1] += 1
+    for (dataset, model), (unrated, total) in sorted(counts.items()):
+        log.info(
+            "groovist %s %s: %d of %d phrases unrated (%.1f%%), left out of the score",
+            dataset,
+            model,
+            unrated,
+            total,
+            100 * unrated / total,
+        )
 
 
 CHECKED_SETTINGS = ("clip_model", "region_model", "regions_per_image", "spacy_model", "dtype")
@@ -286,10 +312,11 @@ def phrase_rows(g: GeneratedStory, phrases: list[Phrase], theta: float) -> list[
             "adapter": g.adapter,
             "prompt_id": g.prompt_id,
             "phrase": p.text,
+            "rated": p.rated,
             "weight": p.weight,
             "alignment": p.alignment,
             "grounded": p.alignment >= theta,
-            "value": p.weight * penalise(p.alignment, theta),
+            "value": p.weight * penalise(p.alignment, theta) if p.rated else None,
         }
         for p in phrases
     ]
@@ -308,11 +335,12 @@ def calibrate(cfg: ExperimentConfig) -> Path:
     """Fix θ per dataset from the reference stories and check that GROOViST sees grounding.
 
     For every dataset in ``data.datasets`` on ``data.split`` (the eval set: the dev subset
-    if ``data.subset`` is ``dev200``), θ = mean alignment (2.5 · max cosine) of all noun
-    phrases of the reference stories. Check: each reference story is also aligned with the
-    images of the next story (sorted by id) that shares no image with it (for VWP: no movie);
-    its own images should score clearly higher. Writes ``<run_dir>/groovist_threshold.json``
-    and logs the ``eval.groovist_threshold`` value to put in the config.
+    if ``data.subset`` is ``dev200``), θ = mean alignment (2.5 · max cosine) of all rated noun
+    phrases of the reference stories (the phrases GROOViST scores). Check: each reference
+    story is also aligned with the images of the next story (sorted by id) that shares no
+    image with it (for VWP: no movie); its own images should score clearly higher. Writes
+    ``<run_dir>/groovist_threshold.json`` and logs the ``eval.groovist_threshold`` value to
+    put in the config.
     """
     if cfg.data.split == "test":
         raise ValueError("calibrate GROOViST on val, never on the test split")
@@ -331,12 +359,13 @@ def calibrate(cfg: ExperimentConfig) -> Path:
     out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for dataset, r in report.items():
         log.info(
-            "groovist %s: θ=%.4f from %d phrases in %d stories; own images %.3f vs other "
-            "%.3f (own wins %.0f%% of %d stories)",
+            "groovist %s: θ=%.4f from %d rated phrases in %d stories (%.1f%% of phrases "
+            "unrated); own images %.3f vs other %.3f (own wins %.0f%% of %d stories)",
             dataset,
             r["theta"],
             r["n_phrases"],
             r["n_stories"],
+            100 * r["unrated_share"],
             r["own_mean_score"],
             r["other_mean_score"],
             100 * r["own_wins_share"],
@@ -369,19 +398,22 @@ def calibrate_dataset(
         aligned = story_phrases_on(ref.story, image_sets, backend, lexicon)
         own.append(aligned[0])
         other.append(aligned[1] if partner is not None else None)
-    alignments = [p.alignment for phrases in own for p in phrases]
+    all_phrases = [p for phrases in own for p in phrases]
+    alignments = [p.alignment for p in rated(all_phrases)]
     if not alignments:
-        raise ValueError(f"no noun phrases in {len(refs)} reference stories: cannot fix θ")
+        raise ValueError(f"no rated noun phrases in {len(refs)} reference stories: cannot fix θ")
     theta = sum(alignments) / len(alignments)
     pairs = [
         (story_score(o, theta), story_score(m, theta))
         for o, m in zip(own, other, strict=True)
-        if o and m
+        if rated(o) and rated(m)
     ]
     return {
         "theta": theta,
         "n_stories": len(refs),
         "n_phrases": len(alignments),
+        "n_unrated": len(all_phrases) - len(alignments),
+        "unrated_share": (len(all_phrases) - len(alignments)) / len(all_phrases),
         "n_compared": len(pairs),
         "own_mean_score": _mean([o for o, _ in pairs]),
         "other_mean_score": _mean([m for _, m in pairs]),
