@@ -16,6 +16,7 @@ Any key can also be overridden on the command line::
 from __future__ import annotations
 
 import dataclasses
+import re
 import types
 import typing
 from dataclasses import dataclass, field
@@ -25,6 +26,10 @@ from typing import Any, Literal
 import yaml
 
 DEFAULT_SEED = 42
+
+# A subset tag names an id list data/splits/<dataset>_<split>_<tag>.txt (dev200, 1010, 791).
+# No leading 0: YAML reads "0710" as the octal number 456.
+SUBSET_TAG_RE = re.compile(r"[a-z1-9][a-z0-9]*")
 
 
 @dataclass
@@ -53,8 +58,18 @@ class DataSection:
     image_dir: str = "data/images"
     splits_dir: str = "data/splits"
     max_image_side: int = 448
-    subset: Literal["dev200", "full"] = "dev200"
+    # "full" = every story; any other tag = only the ids in
+    # data/splits/<dataset>_<split>_<tag>.txt (see p13.common.subset.load_subset_records).
+    subset: str = "dev200"
+    # Size of the dev list that p13-prepare writes (dev<N>); a dev<N> subset must match.
     dev_subset_size: int = 200
+
+    def __post_init__(self) -> None:
+        if not SUBSET_TAG_RE.fullmatch(self.subset):
+            raise ConfigError(
+                f"data.subset: {self.subset!r} must be 'full' or a tag of a-z and 0-9 "
+                "that does not start with 0 (e.g. dev200, 1010)"
+            )
 
 
 @dataclass
@@ -254,7 +269,18 @@ def _apply_override(raw: dict[str, Any], override: str) -> None:
         node = node.setdefault(p, {})
         if not isinstance(node, dict):
             raise ConfigError(f"cannot override {key}: {p} is not a section")
-    node[parts[-1]] = yaml.safe_load(value)
+    parsed = yaml.safe_load(value)
+    if (
+        key.strip() == "data.subset"
+        and isinstance(parsed, int)
+        and not isinstance(parsed, bool)
+        and str(parsed) != value.strip()
+    ):
+        raise ConfigError(
+            f"data.subset: YAML reads {value.strip()!r} as the number {parsed}; "
+            "write the tag without a leading 0 (e.g. dev200, 1010)"
+        )
+    node[parts[-1]] = parsed
 
 
 def _build(cls: type, data: Any, where: str) -> Any:
@@ -279,6 +305,8 @@ def _build(cls: type, data: Any, where: str) -> Any:
     for name, value in data.items():
         tp = hints[name]
         sub = f"{where}:{name}"
+        if cls is DataSection and name == "subset" and type(value) is int:  # not bool
+            value = str(value)  # YAML reads subset: 1010 as the int 1010
         kwargs[name] = (
             _build(tp, value, sub) if dataclasses.is_dataclass(tp) else _coerce(tp, value, sub)
         )
@@ -347,3 +375,9 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("eval.rovist_c_batch_size must be >= 1")
     if cfg.hub.push_adapter and not cfg.hub.repo_id:
         raise ConfigError("hub.push_adapter is true but hub.repo_id is empty")
+    n = cfg.data.dev_subset_size
+    if re.fullmatch(r"dev\d+", cfg.data.subset) and cfg.data.subset != f"dev{n}":
+        raise ConfigError(
+            f"data.subset={cfg.data.subset!r} but data.dev_subset_size={n}: p13-prepare "
+            f"writes the dev list as dev{n}; set both to the same size"
+        )
