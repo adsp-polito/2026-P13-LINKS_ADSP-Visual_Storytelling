@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from p13.common.config import ConfigError, load_config
+from p13.common.config import ConfigError, load_config, parse_config_dict
 from p13.common.prompts import get_prompt
 
 CONFIGS = sorted(p for p in Path("configs").glob("e*.yaml"))
@@ -47,13 +47,49 @@ def test_overrides():
         "model.nmae=x",
         "model.load_in_4bit=yes-please",
         "data.datasets=[coco]",
-        "data.subset=half",
+        "data.subset=../x",
+        "data.subset=Dev200",
+        "data.subset=true",
         "no_equals_sign",
     ],
 )
 def test_bad_values_rejected(override):
     with pytest.raises(ConfigError):
         load_config("configs/e0_zeroshot.yaml", [override])
+
+
+@pytest.mark.parametrize("tag", ["1010", "791", "dev200", "full"])
+def test_subset_tag_override(tag):
+    # YAML reads 1010 and 791 as numbers; they must still become the text tag.
+    cfg = load_config("configs/e0_zeroshot.yaml", [f"data.subset={tag}"])
+    assert cfg.data.subset == tag
+
+
+def test_unquoted_number_subset_in_yaml():
+    assert parse_config_dict({"data": {"subset": 791}}).data.subset == "791"
+
+
+def test_numbers_become_text_only_for_subset():
+    # YAML reads 0710 as the octal int 456; other text fields must not accept it.
+    with pytest.raises(ConfigError, match="experiment:name"):
+        load_config("configs/e0_zeroshot.yaml", ["experiment.name=0710"])
+
+
+def test_subset_with_leading_zero_is_rejected():
+    with pytest.raises(ConfigError, match="leading 0"):
+        load_config("configs/e0_zeroshot.yaml", ["data.subset=0710"])
+
+
+def test_dev_subset_must_match_dev_subset_size():
+    # prepare names the dev list after dev_subset_size; generate/eval read data.subset.
+    with pytest.raises(ConfigError, match="dev_subset_size"):
+        load_config("configs/e0_zeroshot.yaml", ["data.dev_subset_size=100"])
+    with pytest.raises(ConfigError, match="dev_subset_size"):
+        load_config("configs/e0_zeroshot.yaml", ["data.subset=dev100"])
+    cfg = load_config(
+        "configs/e0_zeroshot.yaml", ["data.subset=dev100", "data.dev_subset_size=100"]
+    )
+    assert (cfg.data.subset, cfg.data.dev_subset_size) == ("dev100", 100)
 
 
 def test_prompts_text():

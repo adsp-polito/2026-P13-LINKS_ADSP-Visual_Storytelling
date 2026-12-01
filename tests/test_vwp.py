@@ -1,6 +1,7 @@
 """Tests for the VWP loader. Tiny fake CSVs and images only (CI has no datasets)."""
 
 import csv
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from PIL import Image
 from p13.common.config import parse_config_dict
 from p13.common.jsonl import read_jsonl
 from p13.common.schema import StoryRecord
-from p13.common.subset import read_ids
+from p13.common.subset import read_groups, read_ids
 from p13.data.vwp import (
     DROP_REASONS,
     RawStory,
@@ -18,9 +19,11 @@ from p13.data.vwp import (
     image_key,
     image_urls,
     mask_leaked_names,
+    pick_validation_movies,
     prepare,
     read_csv,
     rewrite_placeholders,
+    shots_of,
     story_text,
 )
 
@@ -182,16 +185,16 @@ def test_up_to_ten_characters_of_a_kind_get_words():
 
 # ---------------------------------------------------------------- CSV
 
-_URL = "https://example.org/VST/alpha/tt0000001_0001{tail}/shot_{n:04d}_img_0.jpg"
+_URL = "https://example.org/VST/alpha/{movie}_0001{tail}/shot_{n:04d}_img_0.jpg"
 
 
-def _url(n: int, tail: str = "_0") -> str:
-    return _URL.format(tail=tail, n=n)
+def _url(n: int, tail: str = "_0", movie: str = "tt0000001") -> str:
+    return _URL.format(movie=movie, tail=tail, n=n)
 
 
-def _sid(n: int, tail: str = "_0") -> str:
-    """Image key of ``_url(n, tail)``: folder + shot file."""
-    return f"tt0000001_0001{tail}_shot_{n:04d}_img_0"
+def _sid(n: int, tail: str = "_0", movie: str = "tt0000001") -> str:
+    """Image key of ``_url(n, tail, movie)``: folder + shot file."""
+    return f"{movie}_0001{tail}_shot_{n:04d}_img_0"
 
 
 def _row(
@@ -205,10 +208,11 @@ def _row(
     links: list[str] | None = None,
     n_listed: int | None = None,
     n_texts: int | None = None,
+    movie: str = "tt0000001",
 ) -> dict[str, str]:
-    links = links if links is not None else [_url(n) for n in shots]
+    links = links if links is not None else [_url(n, movie=movie) for n in shots]
     n_texts = len(links) if n_texts is None else n_texts
-    ids = [_sid(n) for n in shots][: n_listed if n_listed is not None else len(shots)]
+    ids = [_sid(n, movie=movie) for n in shots][: n_listed if n_listed is not None else len(shots)]
     row = {f"link{i}": (links[i] if i < len(links) else "") for i in range(10)}
     row |= {f"text{i}": ("part ." if i < n_texts else "") for i in range(10)}
     row |= {f"char{i}": (chars[i] if i < len(chars) else "{}") for i in range(5)}
@@ -218,6 +222,7 @@ def _row(
         "img_id_list": str(ids),
         "story": story,
         "anonymised_story": anonymised,
+        "imdb_id": movie,
     }
     return row
 
@@ -250,7 +255,7 @@ def test_read_csv_keeps_link_order_and_cleans_text(tmp_path):
     rows = [_row("7", "sc1", [9, 2, 5], "[male0] ran . tom fell .", chars=("Tom",))]
     (story,) = read_csv(_write_csv(tmp_path / "v.csv", rows))
 
-    assert story.story_id == "7" and story.scene_id == "sc1"
+    assert story.story_id == "7" and story.scene_id == "sc1" and story.movie_id == "tt0000001"
     assert story.image_keys == (_sid(9), _sid(2), _sid(5))  # CSV order, not sorted
     assert (story.n_listed, story.n_texts) == (3, 3)
     assert story.text == "a man ran. a person fell."
@@ -278,6 +283,30 @@ def test_read_csv_rejects_duplicate_story_ids(tmp_path):
 
     with pytest.raises(ValueError, match="duplicate story_id"):
         read_csv(_write_csv(tmp_path / "v.csv", rows))
+
+
+def test_read_csv_rejects_an_imdb_id_that_is_not_the_movie_of_its_images(tmp_path):
+    row = _row("1", "sc", [1, 2, 3])  # images in folder tt0000001_0001_0
+    row["imdb_id"] = "tt0000002"
+
+    with pytest.raises(ValueError, match="imdb_id 'tt0000002' but images from"):
+        read_csv(_write_csv(tmp_path / "v.csv", [row]))
+
+
+def test_read_csv_reads_shots_from_img_id_list(tmp_path):
+    row = _row("1", "sc", [1, 2, 3])
+    row["img_id_list"] = str(["tt0047396_0667_0", "tt0047396_0668_1", "not_a_shot"])
+    (story,) = read_csv(_write_csv(tmp_path / "v.csv", [row]))
+    assert story.listed_shots == {("tt0047396", "0667"), ("tt0047396", "0668")}
+    assert story.n_listed == 3
+
+
+def test_shots_of_ignores_the_scene_folder_and_adds_listed_shots():
+    a = _story("a", [1, 2])
+    # The same shot 2 in another scene folder ("_5"), plus one shot only in img_id_list.
+    b = replace(a, image_keys=(_sid(2, "_5"),), listed_shots=frozenset({("tt9", "0007")}))
+    assert shots_of(a) == {("tt0000001", "0001"), ("tt0000001", "0002")}
+    assert shots_of(b) == {("tt0000001", "0002"), ("tt9", "0007")}
 
 
 def test_image_urls_maps_each_shot_once(tmp_path):
@@ -352,6 +381,7 @@ def test_build_records_drop_reasons(tmp_path):
 
     assert [r.id for r in records] == ["ok"]
     assert drops == {
+        "val_overlap": 0,
         "link_count_mismatch": 2,
         "duplicate": 1,
         "bad_length": 1,
@@ -392,6 +422,29 @@ def test_build_records_drops_a_story_with_a_link_gap(tmp_path):
     assert records == [] and drops["link_count_mismatch"] == 1
 
 
+def test_build_records_drops_val_overlap_first(tmp_path):
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    for n in range(1, 7):
+        _make_image(raw, _sid(n))
+    stories = [
+        _story("keep", [1, 2, 3]),
+        _story("shares_shot_4", [4, 5, 6]),
+        _story("gap_and_shares_shot_4", [4, 5, 6], "a woman sat .", aligned=False),
+    ]
+
+    records, drops = build_records(
+        stories,
+        split="train",
+        raw_image_dir=raw,
+        out_image_dir=out,
+        max_image_side=448,
+        exclude_shots={("tt0000001", "0004")},
+    )
+
+    assert [r.id for r in records] == ["keep"]
+    assert drops == _NO_DROPS | {"val_overlap": 2}  # counted before the link gap
+
+
 # ---------------------------------------------------------------- prepare
 
 # story id -> (scene, shots); scenes A and B have two stories each.
@@ -403,14 +456,31 @@ _STORIES = {
 }
 
 
-def _write_split(root: Path, split: str) -> None:
+def _write_split(root: Path, split: str, extra: tuple[dict[str, str], ...] = ()) -> None:
+    """The _STORIES rows (movie tt0000001) plus ``extra`` rows, with an image for every link."""
     vwp = root / "raw" / "vwp"
-    rows = []
-    for story_id, (scene, shots) in _STORIES.items():
-        rows.append(_row(story_id, scene, shots))
-        for n in shots:
-            _make_image(vwp / "images" / split, _sid(n))
+    rows = [_row(story_id, scene, shots) for story_id, (scene, shots) in _STORIES.items()]
+    rows += extra
+    for row in rows:
+        for i in range(10):
+            if row[f"link{i}"]:
+                _make_image(vwp / "images" / split, image_key(row[f"link{i}"]))
     _write_csv(vwp / f"vwp_v2.1_{split}.csv", rows)
+
+
+def _more_train_movies() -> tuple[dict[str, str], ...]:
+    """Two more train movies with two scenes each (one story per scene)."""
+    return (
+        _row("5", "C", [11, 12, 13], movie="tt0000002"),
+        _row("6", "D", [14, 15, 16], movie="tt0000002"),
+        _row("7", "E", [21, 22, 23], movie="tt0000003"),
+        _row("8", "F", [24, 25, 26], movie="tt0000003"),
+    )
+
+
+def _write_val_csv(root: Path, shots: list[int], movie: str = "tt0000009") -> None:
+    """Only the val CSV (no images): what prepare("train") reads for the val shots and movies."""
+    _write_csv(root / "raw" / "vwp" / "vwp_v2.1_val.csv", [_row("v1", "V", shots, movie=movie)])
 
 
 def _cfg(root: Path):
@@ -422,57 +492,159 @@ def _cfg(root: Path):
                 "image_dir": str(root / "images"),
                 "jsonl_dir": str(root / "processed"),
                 "splits_dir": str(root / "splits"),
+                "subset": "dev2",
                 "dev_subset_size": 2,
             }
         }
     )
 
 
-def test_prepare_writes_jsonl_and_one_dev_id_per_scene(tmp_path):
-    _write_split(tmp_path, "val")
+def test_prepare_val_writes_jsonl_groups_and_one_id_per_image_sequence(tmp_path):
+    # Story "4" uses the same shots as story "0" with another text: one image sequence.
+    _write_split(tmp_path, "val", extra=(_row("4", "A", [1, 2, 3], "[female0] sat ."),))
     cfg = _cfg(tmp_path)
 
     out = prepare(cfg, "val")
 
     assert out == tmp_path / "processed" / "vwp_val.jsonl"
     records = read_jsonl(out, StoryRecord)
-    assert [r.id for r in records] == ["0", "1", "2", "3"]  # the full split, not only dev ids
+    assert [r.id for r in records] == ["0", "1", "2", "3", "4"]  # the full split
     assert records[0].story == "a man smiled."
+    groups = read_groups(tmp_path / "processed" / "vwp_val_groups.tsv")
+    assert groups == {"0": "A", "1": "A", "2": "B", "3": "B", "4": "A"}
+    movies = read_groups(tmp_path / "processed" / "vwp_val_movies.tsv")
+    assert movies == dict.fromkeys(groups, "tt0000001")
 
-    dev = read_ids(tmp_path / "splits" / "vwp_val_dev2.txt")
-    scenes = {_STORIES[i][0] for i in dev}
-    assert len(dev) == 2 and scenes == {"A", "B"}  # one story from each scene
+    test_list = tmp_path / "splits" / "vwp_val_4.txt"  # 4 different image sequences
+    ids = read_ids(test_list)
+    assert len(ids) == 4 and {"1", "2", "3"} <= set(ids) and len(set(ids) & {"0", "4"}) == 1
+    assert ids == sorted(ids, key=int)
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_val_4.txt"]  # no dev list
 
-    first = (tmp_path / "splits" / "vwp_val_dev2.txt").read_text(encoding="utf-8")
+    first = test_list.read_text(encoding="utf-8")
     prepare(cfg, "val")  # a second run must not change the committed id list
-    assert (tmp_path / "splits" / "vwp_val_dev2.txt").read_text(encoding="utf-8") == first
+    assert test_list.read_text(encoding="utf-8") == first
 
 
-def test_prepare_train_writes_no_dev_ids(tmp_path):
+def _texts(directory: Path) -> dict[str, str]:
+    return {p.name: p.read_text(encoding="utf-8") for p in directory.iterdir()}
+
+
+def _train_lists(splits: Path) -> tuple[list[str], list[str]]:
+    """(validation ids, train ids) from ``vwp_train_dev2.txt`` and the size-named train list."""
+    (train,) = [p for p in splits.glob("vwp_train_*.txt") if p.name != "vwp_train_dev2.txt"]
+    train_ids = read_ids(train)
+    assert train.name == f"vwp_train_{len(train_ids)}.txt"
+    return read_ids(splits / "vwp_train_dev2.txt"), train_ids
+
+
+def test_prepare_train_writes_movie_disjoint_validation_and_train_lists(tmp_path):
+    _write_split(tmp_path, "train", extra=_more_train_movies())
+    _write_val_csv(tmp_path, [50, 51, 52], movie="tt0000003")  # tt0000003 is also in val
+    cfg = _cfg(tmp_path)
+
+    prepare(cfg, "train")
+
+    processed = tmp_path / "processed"
+    movie_of = read_groups(processed / "vwp_train_movies.tsv")
+    scene_of = read_groups(processed / "vwp_train_groups.tsv")
+    assert movie_of["2"] == "tt0000001" and movie_of["5"] == "tt0000002"
+    assert scene_of["2"] == "B"
+    dev, train = _train_lists(tmp_path / "splits")
+    dev_movies, train_movies = {movie_of[i] for i in dev}, {movie_of[i] for i in train}
+    assert len(dev) == 2 and len({scene_of[i] for i in dev}) == 2  # one story per scene
+    assert len(dev_movies) == 1  # one whole movie holds the 2 validation scenes
+    assert dev_movies | train_movies == {"tt0000001", "tt0000002"}  # not val movie tt0000003
+    assert not dev_movies & train_movies
+    assert train == sorted((i for i in movie_of if movie_of[i] in train_movies), key=int)
+
+    first = _texts(tmp_path / "splits")
+    prepare(cfg, "train")  # a second run must not change the committed lists
+    assert _texts(tmp_path / "splits") == first
+
+
+def test_prepare_train_drops_val_shots_and_keeps_val_movies_out_of_the_lists(tmp_path):
+    _write_split(tmp_path, "train", extra=_more_train_movies())
+    _write_val_csv(tmp_path, [3, 50, 51], movie="tt0000001")  # shot 3 is only in train story "0"
+
+    out = prepare(_cfg(tmp_path), "train")
+
+    assert [r.id for r in read_jsonl(out, StoryRecord)] == ["1", "2", "3", "5", "6", "7", "8"]
+    dev, train = _train_lists(tmp_path / "splits")
+    assert sorted(dev + train) == ["5", "6", "7", "8"]  # no story of val movie tt0000001
+
+
+def test_prepare_train_refuses_an_old_dev_list_with_a_val_movie(tmp_path):
+    # Case of #25: the dev list from before has stories from movies that are also in val.
+    _write_split(tmp_path, "train", extra=_more_train_movies())
+    _write_val_csv(tmp_path, [50, 51, 52], movie="tt0000001")
+    old = tmp_path / "splits" / "vwp_train_dev2.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("0\n5\n", encoding="utf-8")  # story "0" is from tt0000001
+
+    with pytest.raises(RuntimeError, match="of VWP val, our test set"):
+        prepare(_cfg(tmp_path), "train")
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_train_dev2.txt"]
+
+
+def test_prepare_train_refuses_a_dev_list_that_shares_a_movie_with_train(tmp_path):
+    _write_split(tmp_path, "train", extra=_more_train_movies())
+    _write_val_csv(tmp_path, [50, 51, 52])
+    old = tmp_path / "splits" / "vwp_train_dev2.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("5\n7\n", encoding="utf-8")  # two movies: train gets at least one of them
+
+    with pytest.raises(RuntimeError, match="share"):
+        prepare(_cfg(tmp_path), "train")
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_train_dev2.txt"]
+
+
+def test_prepare_train_fails_with_only_one_train_movie(tmp_path):
+    _write_split(tmp_path, "train")  # every story is from tt0000001
+    _write_val_csv(tmp_path, [50, 51, 52])
+
+    with pytest.raises(ValueError, match="not enough VWP train movies"):
+        prepare(_cfg(tmp_path), "train")
+
+
+def test_prepare_train_fails_without_val_csv(tmp_path):
     _write_split(tmp_path, "train")
-
-    prepare(_cfg(tmp_path), "train")
-
-    assert not (tmp_path / "splits").exists()
+    with pytest.raises(FileNotFoundError, match=r"vwp_v2\.1_val\.csv"):
+        prepare(_cfg(tmp_path), "train")
 
 
-def test_prepare_skips_dev_ids_when_images_are_missing(tmp_path):
+def test_prepare_skips_id_lists_when_images_are_missing(tmp_path):
     _write_split(tmp_path, "val")
     (tmp_path / "raw" / "vwp" / "images" / "val" / f"{_sid(8)}.jpg").unlink()
 
     prepare(_cfg(tmp_path), "val")
 
-    assert not (tmp_path / "splits" / "vwp_val_dev2.txt").exists()
+    assert not list((tmp_path / "splits").glob("vwp_val_*.txt"))
 
 
-def test_prepare_fails_if_committed_dev_ids_are_not_built(tmp_path):
+def test_prepare_fails_if_committed_ids_are_not_built(tmp_path):
     _write_split(tmp_path, "val")
-    dev = tmp_path / "splits" / "vwp_val_dev2.txt"
-    dev.parent.mkdir(parents=True)
-    dev.write_text("0\n99\n", encoding="utf-8")
+    committed = tmp_path / "splits" / "vwp_val_4.txt"
+    committed.parent.mkdir(parents=True)
+    committed.write_text("0\n99\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="not built here"):
         prepare(_cfg(tmp_path), "val")
+
+
+def test_prepare_checks_the_committed_test_list_when_an_image_breaks(tmp_path):
+    # Review case (#21): a broken image removes an image sequence, so this run would name
+    # the list vwp_val_3. The committed vwp_val_4 must still be checked, and no new list
+    # may be written.
+    _write_split(tmp_path, "val")
+    cfg = _cfg(tmp_path)
+    prepare(cfg, "val")  # writes vwp_val_4.txt
+    raw_images = tmp_path / "raw" / "vwp" / "images" / "val"
+    (raw_images / f"{_sid(8)}.jpg").write_bytes(b"not an image")  # shot 8: only story "3"
+
+    with pytest.raises(RuntimeError, match="not built here"):
+        prepare(cfg, "val")
+    assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_val_4.txt"]
 
 
 def test_prepare_keeps_old_jsonl_when_nothing_is_built(tmp_path):
@@ -506,3 +678,24 @@ def test_prepare_fails_without_image_folder(tmp_path):
 
     with pytest.raises(FileNotFoundError, match="images"):
         prepare(_cfg(tmp_path), "val")
+
+
+# ---------------------------------------------------------------- pick_validation_movies
+
+
+def test_pick_validation_movies_takes_whole_movies_until_enough_scenes():
+    movie_of = {"1": "m1", "2": "m1", "3": "m2", "4": "m3", "5": "m3"}
+    scene_of = {"1": "a", "2": "b", "3": "c", "4": "d", "5": "e"}
+
+    picked = pick_validation_movies(set(movie_of), movie_of, scene_of, 2, seed=42)
+
+    assert len({scene_of[i] for i in movie_of if movie_of[i] in picked}) >= 2
+    assert picked < {"m1", "m2", "m3"}  # at least one movie is left for train
+    assert pick_validation_movies(set(movie_of), movie_of, scene_of, 2, seed=42) == picked
+
+
+def test_pick_validation_movies_fails_if_no_movie_would_be_left():
+    movie_of, scene_of = {"1": "m1", "2": "m1"}, {"1": "a", "2": "b"}
+
+    with pytest.raises(ValueError, match="not enough VWP train movies"):
+        pick_validation_movies({"1", "2"}, movie_of, scene_of, 2, seed=42)
