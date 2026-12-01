@@ -46,6 +46,8 @@ eval = [
 ]
 vllm = ["vllm>=0.11"]
 dev = ["ruff>=0.8", "pytest>=8.3", "pre-commit>=4.0"]
+# EDA notebooks (notebooks/): VS Code / Jupyter kernel, tables and plots.
+notebooks = ["pandas>=2.2", "matplotlib>=3.8", "ipykernel>=6.29"]
 
 [project.scripts]
 p13-prepare = "p13.cli:prepare_main"
