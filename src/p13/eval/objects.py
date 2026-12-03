@@ -275,9 +275,9 @@ def calibrate_dataset(
     for i, ref in enumerate(refs):
         objects = story_objects(ref.story, backend, lexicon, min_concreteness)
         own.extend(best_scores(objects, ref.images, detector, template))
-        partner = gv._partner(refs, sources, i)
-        if partner is not None:
-            other.extend(best_scores(objects, partner.images, detector, template))
+        unrelated = gv.partner(refs, sources, i)
+        if unrelated is not None:
+            other.extend(best_scores(objects, unrelated.images, detector, template))
     if not own:
         raise ValueError(f"no objects in {len(refs)} reference stories: cannot fix the threshold")
     threshold = recall_threshold(own, recall)

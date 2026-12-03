@@ -409,14 +409,14 @@ def calibrate_dataset(
 ) -> dict[str, Any]:
     refs = sorted(refs, key=lambda r: r.id)
     sources = [distractor_sources(r) for r in refs]
-    partners = [_partner(refs, sources, i) for i in range(len(refs))]
+    partners = [partner(refs, sources, i) for i in range(len(refs))]
     own: list[list[Phrase]] = []
     other: list[list[Phrase] | None] = []
-    for ref, partner in zip(refs, partners, strict=True):
-        image_sets = [ref.images] if partner is None else [ref.images, partner.images]
+    for ref, unrelated in zip(refs, partners, strict=True):
+        image_sets = [ref.images] if unrelated is None else [ref.images, unrelated.images]
         aligned = story_phrases_on(ref.story, image_sets, backend, lexicon)
         own.append(aligned[0])
-        other.append(aligned[1] if partner is not None else None)
+        other.append(aligned[1] if unrelated is not None else None)
     all_phrases = [p for phrases in own for p in phrases]
     alignments = [p.alignment for p in rated(all_phrases)]
     if not alignments:
@@ -543,7 +543,9 @@ def distractor_sources(ref: StoryRecord) -> set[str]:
     return movies
 
 
-def _partner(refs: list[StoryRecord], sources: list[set[str]], i: int) -> StoryRecord | None:
+def partner(refs: list[StoryRecord], sources: list[set[str]], i: int) -> StoryRecord | None:
+    """The next story after ``refs[i]`` (wrapping round) that shares no image source with it
+    (for VWP: no movie), or None. Used as the unrelated story in calibration checks."""
     for step in range(1, len(refs)):
         j = (i + step) % len(refs)
         if sources[i].isdisjoint(sources[j]):
