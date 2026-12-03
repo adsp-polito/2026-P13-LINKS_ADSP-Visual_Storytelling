@@ -3,9 +3,10 @@
 1. Objects: spaCy nouns (``NOUN``) of the lower-cased story, as lemmas, distinct per story,
    whose Brysbaert concreteness (the word, else its lemma) is at least
    ``eval.obj_min_concreteness``. Abstract or unrated nouns can't be detected and are left out.
-2. Each object becomes an OWLv2 text query (``eval.obj_query_template``) on every image of the
-   sequence, shrunk to ``data.max_image_side``. Its score = the best box probability over all
-   boxes of all images.
+2. Each object becomes an OWLv2 text query (``eval.obj_query_template``, by default the bare
+   noun, which reads right for mass nouns and plurals too: "sand", "people") on every image of
+   the sequence, shrunk to ``data.max_image_side``. Its score = the best box probability over
+   all boxes of all images.
 3. Found if the score reaches ``eval.obj_threshold[dataset].threshold``. The threshold is
    calibrated on the human stories of ``eval.calibration_subset``: the score that
    ``eval.obj_calibration_recall`` of their objects reach.

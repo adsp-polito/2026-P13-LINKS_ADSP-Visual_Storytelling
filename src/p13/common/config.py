@@ -193,7 +193,7 @@ class EvalSection:
     first_names_file: str = "data/raw/names/first_names.txt"
     places_file: str = "data/raw/names/places.txt"
     obj_min_concreteness: float = 4.0
-    obj_query_template: str = "a photo of a {}"
+    obj_query_template: str = "{}"
     obj_calibration_recall: float = 0.9
     obj_threshold: dict[str, ObjectThreshold] = field(default_factory=dict)
     groovist_threshold: dict[str, GroovistThreshold] = field(default_factory=dict)

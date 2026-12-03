@@ -152,7 +152,7 @@ def test_evaluate_scores_objects_and_halluc_any(tmp_path, story_dict, generated_
         monkeypatch,
         stories,
         "halluc_ner,halluc_obj_share,n_objects,halluc_any",
-        found={(image, "a photo of a dog"): 0.9, (image, "a photo of a cake"): 0.1},
+        found={(image, "dog"): 0.9, (image, "cake"): 0.1},
     )
     rows = _rows(evaluate(cfg, [gens]))
     assert rows["s1"]["halluc_obj_share"] == "0.5"
