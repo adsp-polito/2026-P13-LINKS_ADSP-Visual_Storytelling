@@ -1,0 +1,206 @@
+"""Hallucination checks that need no images: invented names, places and specific dates.
+
+``halluc_ner`` counts the distinct invented specifics of a story, found on the lower-cased text
+by three sources merged by text:
+
+1. spaCy NER: entities labelled PERSON, GPE, LOC or FAC (spaCy's DATE label is not used).
+2. Name lists (``eval.first_names_file``, ``eval.places_file``), because spaCy misses names
+   without capitals. A listed word or phrase counts if spaCy tags one of its words PROPN or it
+   is not a common English word (not in the concreteness list).
+3. Date patterns: years, decades, calendar dates and a month used as a time. Holidays,
+   weekdays, seasons, relative time, ages and a bare month name don't count.
+
+Every counted span is written to ``<run_dir>/halluc_ner_spans.jsonl`` for error analysis.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from p13.common.config import ExperimentConfig
+from p13.common.schema import GeneratedStory
+
+log = logging.getLogger(__name__)
+
+NER_LABELS = frozenset({"PERSON", "GPE", "LOC", "FAC"})
+NER_SPANS_FILE = "halluc_ner_spans.jsonl"
+NAME_SOURCE = "name_list"
+PLACE_SOURCE = "place_list"
+DATE_SOURCE = "date"
+
+_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+DATE_PATTERNS = (
+    re.compile(r"\b(?:1[5-9]|20)\d\ds?\b"),
+    re.compile(r"(?:\bthe\s+|')[1-9]0s\b"),
+    re.compile(r"\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b"),
+    re.compile(rf"\b(?:{_MONTHS})\s+{_DAY}\b"),
+    re.compile(rf"\b(?:{_MONTHS})\s+(?:1[5-9]|20)\d\d\b"),
+    re.compile(rf"\b{_DAY}\s+(?:of\s+)?(?:{_MONTHS})\b"),
+    re.compile(rf"\b(?:(?:in|last|early|late|since|until|during)\s+|mid-)(?:{_MONTHS})\b"),
+)
+HOLIDAY_PATTERNS = (re.compile(r"\b(?:4th|fourth)\s+of\s+july\b"),)
+
+Token = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class Parsed:
+    tokens: list[Token]
+    ents: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class Span:
+    text: str
+    source: str
+
+
+class NerBackend(Protocol):
+    def parse(self, text: str) -> Parsed: ...
+
+
+def find_dates(text: str) -> list[str]:
+    """Specific dates in ``text``, longest first when matches overlap, holidays left out."""
+    holidays = [m.span() for p in HOLIDAY_PATTERNS for m in p.finditer(text)]
+    found = [m.span() for p in DATE_PATTERNS for m in p.finditer(text)]
+    kept: list[tuple[int, int]] = []
+    for start, end in sorted(found, key=lambda s: (s[0] - s[1], s[0])):
+        if any(start < e and s < end for s, e in [*kept, *holidays]):
+            continue
+        kept.append((start, end))
+    return [text[s:e] for s, e in sorted(kept)]
+
+
+def find_listed(
+    tokens: list[Token], listed: dict[str, str], common: dict[str, float] | set[str]
+) -> list[Span]:
+    """Listed names and places in the token sequence, longest match first, no overlaps.
+
+    ``listed`` maps a lower-cased word or phrase to its source. A match counts if one of its
+    tokens is tagged PROPN or the phrase is not a common English word.
+    """
+    longest = max((len(phrase.split()) for phrase in listed), default=0)
+    spans: list[Span] = []
+    i = 0
+    while i < len(tokens):
+        for n in range(min(longest, len(tokens) - i), 0, -1):
+            window = tokens[i : i + n]
+            phrase = " ".join(word for word, _ in window)
+            if phrase not in listed:
+                continue
+            if any(pos == "PROPN" for _, pos in window) or phrase not in common:
+                spans.append(Span(phrase, listed[phrase]))
+                i += n
+                break
+        else:
+            i += 1
+    return spans
+
+
+def invented_specifics(
+    story: str,
+    backend: NerBackend,
+    listed: dict[str, str],
+    common: dict[str, float] | set[str],
+) -> list[Span]:
+    """Distinct invented names, places and specific dates of a story (lower-cased first).
+
+    A name or place that is part of a date ("june" in "june 1998") counts only as the date.
+    """
+    text = story.lower()
+    parsed = backend.parse(text)
+    dates = find_dates(text)
+    spans = [Span(t.lower(), label) for t, label in parsed.ents if label in NER_LABELS]
+    spans += find_listed(parsed.tokens, listed, common)
+    spans = [s for s in spans if not any(_contains(d, s.text) for d in dates)]
+    spans += [Span(d, DATE_SOURCE) for d in dates]
+    seen: set[str] = set()
+    distinct = []
+    for span in spans:
+        key = " ".join(span.text.split())
+        if key and key not in seen:
+            seen.add(key)
+            distinct.append(Span(key, span.source))
+    return distinct
+
+
+def _contains(date: str, phrase: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(' '.join(phrase.split()))}(?!\w)", date) is not None
+
+
+def ner_scores(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, float]:
+    """``halluc_ner`` per story: the number of distinct invented specifics."""
+    from p13.eval.groovist import load_lexicon
+
+    backend = load_ner_backend(cfg.eval.spacy_model)
+    listed = load_name_lists(cfg.eval.first_names_file, cfg.eval.places_file)
+    common = load_lexicon(cfg.eval.concreteness_file)
+    out: dict[Any, float] = {}
+    rows: list[dict[str, Any]] = []
+    for g in gens:
+        spans = invented_specifics(g.story, backend, listed, common)
+        out[g.key] = float(len(spans))
+        rows.extend(
+            {
+                "dataset": g.dataset,
+                "split": g.split,
+                "id": g.id,
+                "model": g.model,
+                "adapter": g.adapter,
+                "prompt_id": g.prompt_id,
+                "text": s.text,
+                "source": s.source,
+            }
+            for s in spans
+        )
+    path = cfg.run_dir / NER_SPANS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    return out
+
+
+@functools.lru_cache(maxsize=2)
+def load_name_lists(first_names_file: str, places_file: str) -> dict[str, str]:
+    """Lower-cased names and places, one per line; a phrase in both lists is a place."""
+    listed = {name: NAME_SOURCE for name in _read_list(first_names_file, "eval.first_names_file")}
+    listed.update({place: PLACE_SOURCE for place in _read_list(places_file, "eval.places_file")})
+    return listed
+
+
+def _read_list(path: str, key: str) -> list[str]:
+    file = Path(path)
+    if not file.is_file():
+        raise FileNotFoundError(
+            f"{file} not found: halluc_ner needs a name list there, one name per line "
+            f"(or set {key})"
+        )
+    lines = file.read_text(encoding="utf-8").splitlines()
+    return [" ".join(line.lower().split()) for line in lines if line.strip()]
+
+
+@functools.lru_cache(maxsize=1)
+def load_ner_backend(spacy_model: str) -> NerBackend:
+    return _SpacyBackend(spacy_model)
+
+
+class _SpacyBackend:
+    def __init__(self, spacy_model: str) -> None:
+        import spacy
+
+        log.info("halluc_ner: loading %s", spacy_model)
+        self._nlp = spacy.load(spacy_model)
+
+    def parse(self, text: str) -> Parsed:
+        doc = self._nlp(text)
+        return Parsed(
+            tokens=[(t.lower_, t.pos_) for t in doc],
+            ents=[(e.text, e.label_) for e in doc.ents],
+        )

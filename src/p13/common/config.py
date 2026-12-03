@@ -178,6 +178,8 @@ class EvalSection:
     regions_per_image: int = 10
     dtype: Literal["float32", "float16", "bfloat16"] = "float32"
     concreteness_file: str = "data/raw/concreteness/brysbaert2014.tsv"
+    first_names_file: str = "data/raw/names/first_names.txt"
+    places_file: str = "data/raw/names/places.txt"
     groovist_threshold: dict[str, GroovistThreshold] = field(default_factory=dict)
     calibration_subset: dict[str, str] = field(
         default_factory=lambda: {

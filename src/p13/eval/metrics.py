@@ -172,10 +172,12 @@ def halluc_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) ->
 
 
 def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Count of invented names / places / specific dates per story (spaCy NER: PERSON;
-    GPE / LOC / FAC; DATE only for specific dates such as years or calendar dates, not vague
-    phrases like "the weekend")."""
-    raise _todo("halluc_ner")
+    """Number of distinct invented names / places / specific dates per story: spaCy NER
+    (PERSON, GPE / LOC / FAC), name lists and date patterns, all on the lower-cased story.
+    Details in :mod:`p13.eval.hallucination`."""
+    from p13.eval import hallucination as hl
+
+    return hl.ner_scores(gens, cfg)
 
 
 def halluc_obj_share(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
@@ -585,7 +587,11 @@ CORPUS_METRICS: dict[str, Callable[[list[GeneratedStory]], float]] = {
     "distinct_2": distinct_2,
 }
 
-RUN_SIDE_FILES: tuple[str, ...] = ("groovist_phrases.jsonl", "groovist_settings.json")
+RUN_SIDE_FILES: tuple[str, ...] = (
+    "groovist_phrases.jsonl",
+    "groovist_settings.json",
+    "halluc_ner_spans.jsonl",
+)
 
 HUMAN_MODEL = "human"
 HUMAN_PROMPT_ID = "reference"
