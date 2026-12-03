@@ -25,17 +25,20 @@ COMMON = {"will", "rose", "paris"}
 
 
 class FakeBackend:
-    def __init__(self, ents=None, pos=None):
+    def __init__(self, ents=None, pos=None, lemmas=None, counts=frozenset()):
         self.ents = ents or {}
         self.pos = pos or {}
+        self.lemmas = lemmas or {}
+        self.counts = frozenset(counts)
         self.texts = []
 
     def parse(self, text):
         self.texts.append(text)
         words = text.replace(".", " .").replace(",", " ,").split()
         return Parsed(
-            tokens=[(w, self.pos.get(w, "NOUN"), w) for w in words],
+            tokens=[(w, self.pos.get(w, "NOUN"), self.lemmas.get(w, w)) for w in words],
             ents=self.ents.get(text, []),
+            counts=self.counts,
         )
 
 
@@ -63,6 +66,8 @@ def test_find_dates_counts_specific_dates(text, expected):
         "a man in his 50s sat down",
         "we may go , the band will march",
         "this may be the best day",
+        "it cost $ 2000 and later $2000",
+        "fireworks on july 4th and on july 4",
     ],
 )
 def test_find_dates_skips_vague_times_holidays_and_bare_months(text):
@@ -89,6 +94,17 @@ def test_listed_phrase_counts_if_propn_or_not_a_common_word():
     ]
 
 
+def test_listed_word_must_be_a_noun_and_not_an_inflected_common_word():
+    tokens = [
+        ("irish", "ADJ", "irish"),
+        ("tours", "NOUN", "tour"),
+        ("na", "PROPN", "to"),
+        ("maria", "NOUN", "maria"),
+    ]
+    listed = {**LISTED, "irish": "name_list", "tours": "place_list", "na": "name_list"}
+    assert find_listed(tokens, listed, {*COMMON, "tour", "to"}) == [Span("maria", "name_list")]
+
+
 def test_listed_phrases_match_longest_first():
     tokens = [(w, pos, w) for w, pos in [("new", "ADJ"), ("york", "NOUN"), ("is", "AUX")]]
     assert find_listed(tokens, {**LISTED, "york": "place_list"}, COMMON) == [
@@ -112,6 +128,12 @@ def test_a_name_inside_a_date_counts_only_as_the_date():
     backend = FakeBackend(ents={text: [("june", "PERSON")]}, pos={"june": "PROPN"})
     names = {**LISTED, "june": "name_list"}
     assert invented_specifics(text, backend, names, COMMON) == [Span("june 1998", "date")]
+
+
+def test_a_number_counting_a_plural_noun_is_not_a_date():
+    text = "1500 people came in 1998."
+    backend = FakeBackend(counts={"1500"})
+    assert invented_specifics(text, backend, LISTED, COMMON) == [Span("1998", "date")]
 
 
 def test_invented_specifics_ignores_other_entity_labels():

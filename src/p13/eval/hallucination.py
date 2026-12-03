@@ -1,14 +1,19 @@
 """Hallucination checks: invented names, places and dates (``halluc_ner``) and ``halluc_any``.
 
-``halluc_ner`` counts the distinct invented specifics of a story, found on the lower-cased text
-by three sources merged by text:
+``halluc_ner`` counts the distinct invented specifics of a story. Every story is lower-cased
+first: the VIST and VWP references are lower-case, so the fine-tuned model writes lower-case
+and the zero-shot model doesn't, and lower-casing checks every system the same way. Three
+sources, merged by text:
 
 1. spaCy NER: entities labelled PERSON, GPE, LOC or FAC (spaCy's DATE label is not used).
-2. Name lists (``eval.first_names_file``, ``eval.places_file``), because spaCy misses names
-   without capitals. A listed word or phrase counts if spaCy tags one of its words PROPN or it
-   is not a common English word (not in the concreteness list).
+2. Name lists (``eval.first_names_file``, ``eval.places_file``, from
+   ``data/download_names.py``), because spaCy misses names without capitals. A listed word or
+   phrase counts if its last word is a noun or proper noun, it is not an inflected form of a
+   common English word ("tours", "numbers"), and spaCy tags one of its words PROPN or it is
+   not a common English word (not in the concreteness list).
 3. Date patterns: years, decades, calendar dates and a month used as a time. Holidays,
-   weekdays, seasons, relative time, ages and a bare month name don't count.
+   weekdays, seasons, relative time, ages, a bare month name, an amount after "$" and a count
+   of a plural noun ("1500 people") don't count.
 
 Every counted span is written to ``<run_dir>/halluc_ner_spans.jsonl`` for error analysis.
 
@@ -40,7 +45,7 @@ DATE_SOURCE = "date"
 _MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
 _DAY = r"\d{1,2}(?:st|nd|rd|th)?"
 DATE_PATTERNS = (
-    re.compile(r"\b(?:1[5-9]|20)\d\ds?\b"),
+    re.compile(r"(?<!\$)(?<!\$ )\b(?:1[5-9]|20)\d\ds?\b"),
     re.compile(r"(?:\bthe\s+|')[1-9]0s\b"),
     re.compile(r"\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b"),
     re.compile(rf"\b(?:{_MONTHS})\s+{_DAY}\b"),
@@ -48,7 +53,11 @@ DATE_PATTERNS = (
     re.compile(rf"\b{_DAY}\s+(?:of\s+)?(?:{_MONTHS})\b"),
     re.compile(rf"\b(?:(?:in|last|early|late|since|until|during)\s+|mid-)(?:{_MONTHS})\b"),
 )
-HOLIDAY_PATTERNS = (re.compile(r"\b(?:4th|fourth)\s+of\s+july\b"),)
+HOLIDAY_PATTERNS = (
+    re.compile(r"\b(?:4th|fourth)\s+of\s+july\b"),
+    re.compile(r"\bjuly\s+(?:4th|4|fourth)\b"),
+)
+NAME_POS = frozenset({"NOUN", "PROPN"})
 
 Token = tuple[str, str, str]
 
@@ -57,6 +66,7 @@ Token = tuple[str, str, str]
 class Parsed:
     tokens: list[Token]
     ents: list[tuple[str, str]]
+    counts: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -86,8 +96,9 @@ def find_listed(
 ) -> list[Span]:
     """Listed names and places in the token sequence, longest match first, no overlaps.
 
-    ``listed`` maps a lower-cased word or phrase to its source. A match counts if one of its
-    tokens is tagged PROPN or the phrase is not a common English word.
+    ``listed`` maps a lower-cased word or phrase to its source. A match counts if its last
+    token is a noun or proper noun, a single word is not an inflected form of a common word,
+    and one of its tokens is tagged PROPN or the phrase is not a common English word.
     """
     longest = max((len(phrase.split()) for phrase in listed), default=0)
     spans: list[Span] = []
@@ -96,15 +107,22 @@ def find_listed(
         for n in range(min(longest, len(tokens) - i), 0, -1):
             window = tokens[i : i + n]
             phrase = " ".join(word for word, *_ in window)
-            if phrase not in listed:
-                continue
-            if any(pos == "PROPN" for _, pos, _ in window) or phrase not in common:
+            if phrase in listed and _is_listed_name(window, phrase, common):
                 spans.append(Span(phrase, listed[phrase]))
                 i += n
                 break
         else:
             i += 1
     return spans
+
+
+def _is_listed_name(window: list[Token], phrase: str, common: dict[str, float] | set[str]) -> bool:
+    if window[-1][1] not in NAME_POS:
+        return False
+    word, _, lemma = window[0]
+    if len(window) == 1 and lemma != word and lemma in common:
+        return False
+    return any(pos == "PROPN" for _, pos, _ in window) or phrase not in common
 
 
 def invented_specifics(
@@ -115,11 +133,12 @@ def invented_specifics(
 ) -> list[Span]:
     """Distinct invented names, places and specific dates of a story (lower-cased first).
 
-    A name or place that is part of a date ("june" in "june 1998") counts only as the date.
+    A name or place that is part of a date ("june" in "june 1998") counts only as the date. A
+    number that counts a plural noun ("1500 people") is not a date.
     """
     text = story.lower()
     parsed = backend.parse(text)
-    dates = find_dates(text)
+    dates = [d for d in find_dates(text) if d not in parsed.counts]
     spans = [Span(t.lower(), label) for t, label in parsed.ents if label in NER_LABELS]
     spans += find_listed(parsed.tokens, listed, common)
     spans = [s for s in spans if not any(_contains(d, s.text) for d in dates)]
@@ -228,5 +247,10 @@ class _SpacyBackend:
             self._parsed[text] = Parsed(
                 tokens=[(t.lower_, t.pos_, t.lemma_.lower()) for t in doc],
                 ents=[(e.text, e.label_) for e in doc.ents],
+                counts=frozenset(
+                    t.lower_
+                    for t in doc
+                    if t.dep_ == "nummod" and t.head.i == t.i + 1 and t.head.tag_ == "NNS"
+                ),
             )
         return self._parsed[text]
