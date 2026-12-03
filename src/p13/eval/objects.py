@@ -11,7 +11,11 @@
    calibrated on the human stories of ``eval.calibration_subset``: the score that
    ``eval.obj_calibration_recall`` of their objects reach.
 
-Every object of every scored story is written to ``<run_dir>/halluc_objects.jsonl``.
+Stories in ``eval.obj_skip_ids`` (VIST stories whose photos are all Flickr's "This photo is
+no longer available" page) are left out of calibration and get no object check: an empty
+``halluc_obj_share``, and ``halluc_any`` from names, places and dates only.
+
+Every object of every checked story is written to ``<run_dir>/halluc_objects.jsonl``.
 """
 
 from __future__ import annotations
@@ -134,9 +138,15 @@ def _detect_group(
     template = cfg.eval.obj_query_template
     result = Detection(share={}, count={}, missing={})
     rows: list[dict[str, Any]] = []
+    skipped = []
     for g in gens:
         threshold = cfg.eval.obj_threshold[g.dataset].threshold
         objects = story_objects(g.story, backend, lexicon, cfg.eval.obj_min_concreteness)
+        if g.id in cfg.eval.obj_skip_ids.get(g.dataset, []):
+            skipped.append(f"{g.dataset} {g.id}")
+            result.count[g.key] = float(len(objects))
+            result.missing[g.key] = 0.0
+            continue
         scores = best_scores(objects, refs[g.key].images, detector, template)
         found = [s >= threshold for s in scores]
         result.count[g.key] = float(len(objects))
@@ -157,6 +167,12 @@ def _detect_group(
                 "found": f,
             }
             for o, s, f in zip(objects, scores, found, strict=True)
+        )
+    if skipped:
+        log.warning(
+            "object check skipped for %d stories in eval.obj_skip_ids: %s",
+            len(skipped),
+            ", ".join(skipped),
         )
     path = cfg.run_dir / OBJECTS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,9 +226,17 @@ def calibrate(cfg: ExperimentConfig) -> Path:
     Threshold = the score that ``eval.obj_calibration_recall`` of the objects people mention
     reach on their own images. Check: the same objects on the images of an unrelated story
     (as for GROOViST: no shared image, for VWP no shared movie) should be found far less
-    often. Writes ``<run_dir>/obj_threshold.json`` and logs the line to put in the config.
+    often. Stories in ``eval.obj_skip_ids`` are left out. Writes
+    ``<run_dir>/obj_threshold.json`` and logs the line to put in the config.
     """
-    refs = {dataset: gv.calibration_references(cfg, dataset) for dataset in cfg.data.datasets}
+    refs = {
+        dataset: [
+            r
+            for r in gv.calibration_references(cfg, dataset)
+            if r.id not in cfg.eval.obj_skip_ids.get(dataset, [])
+        ]
+        for dataset in cfg.data.datasets
+    }
     detector = load_detector(cfg)
     backend = hl.load_ner_backend(cfg.eval.spacy_model)
     lexicon = gv.load_lexicon(cfg.eval.concreteness_file)
@@ -229,6 +253,7 @@ def calibrate(cfg: ExperimentConfig) -> Path:
                 cfg.eval.obj_calibration_recall,
             ),
             "calibration_subset": cfg.eval.calibration_subset[dataset],
+            "skipped_ids": cfg.eval.obj_skip_ids.get(dataset, []),
             "settings": settings,
         }
         for dataset in cfg.data.datasets

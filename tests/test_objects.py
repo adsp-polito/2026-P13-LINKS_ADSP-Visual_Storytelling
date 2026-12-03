@@ -242,6 +242,63 @@ def test_object_check_refuses_stories_mixed_with_the_calibration_list(
         evaluate(cfg, [gens])
 
 
+def test_object_check_skips_stories_without_photos(
+    tmp_path, story_dict, generated_dict, monkeypatch, caplog
+):
+    image = story_dict["images"][1]
+    stories = {"s1": "A dog ran with a cake.", "s2": "Maria had a cake."}
+    cfg, gens, detector = _setup(
+        tmp_path,
+        story_dict,
+        generated_dict,
+        monkeypatch,
+        stories,
+        "halluc_obj_share,n_objects,halluc_any",
+        found={(image, "dog"): 0.9},
+    )
+    cfg.eval.obj_skip_ids = {"vist": ["s1", "s2"]}
+    with caplog.at_level(logging.WARNING):
+        rows = _rows(evaluate(cfg, [gens]))
+    assert "skipped for 2 stories" in caplog.text
+    assert detector.calls == []
+    assert rows["s1"]["halluc_obj_share"] == ""
+    assert rows["s1"]["n_objects"] == "2.0"
+    assert rows["s1"]["halluc_any"] == "0.0"
+    assert rows["s2"]["halluc_any"] == "1.0"
+    assert _object_rows(cfg) == []
+
+
+def test_calibration_leaves_out_skipped_stories(tmp_path, story_dict, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        gv,
+        "calibration_references",
+        lambda cfg, d: [StoryRecord.model_validate({**story_dict, "id": i}) for i in ("c1", "c2")],
+    )
+    monkeypatch.setattr(objects, "load_detector", lambda cfg: FakeDetector())
+    monkeypatch.setattr(hl, "load_ner_backend", lambda name: FakeNlp())
+    monkeypatch.setattr(gv, "load_lexicon", lambda path: LEXICON)
+
+    def fake_calibrate_dataset(refs, *args):
+        seen.extend(r.id for r in refs)
+        return {
+            "threshold": 0.3,
+            "n_stories": 1,
+            "n_objects": 1,
+            "own_found_share": 1.0,
+            "other_found_share": 0.0,
+        }
+
+    monkeypatch.setattr(objects, "calibrate_dataset", fake_calibrate_dataset)
+    cfg = load_config(
+        "configs/e0_zeroshot.yaml",
+        [f"output.dir={tmp_path}", "data.datasets=[vist]", "eval.obj_skip_ids={vist: [c2]}"],
+    )
+    report = json.loads(objects.calibrate(cfg).read_text(encoding="utf-8"))
+    assert seen == ["c1"]
+    assert report["vist"]["skipped_ids"] == ["c2"]
+
+
 def test_object_file_is_a_run_side_file():
     assert objects.OBJECTS_FILE in RUN_SIDE_FILES
 
@@ -295,6 +352,7 @@ def test_threshold_line_loads_back_into_the_config():
     [
         ("eval.obj_query_template=a photo", "obj_query_template"),
         ("eval.obj_calibration_recall=0", "obj_calibration_recall"),
+        ("eval.obj_skip_ids={nope: [x]}", "unknown dataset"),
         ('eval.obj_threshold={"vist": {"threshold": 0.3}}', "missing key"),
         ("eval.obj_threshold=" + _entry().replace('"vist"', '"nope"'), "unknown dataset"),
     ],

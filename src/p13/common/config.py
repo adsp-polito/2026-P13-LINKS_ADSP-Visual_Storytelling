@@ -196,6 +196,23 @@ class EvalSection:
     obj_query_template: str = "{}"
     obj_calibration_recall: float = 0.9
     obj_threshold: dict[str, ObjectThreshold] = field(default_factory=dict)
+    obj_skip_ids: dict[str, list[str]] = field(
+        default_factory=lambda: {
+            "vist": [
+                "41025",
+                "41178",
+                "45828",
+                "46114",
+                "46756",
+                "49065",
+                "49240",
+                "49667",
+                "49762",
+                "49982",
+                "50292",
+            ]
+        }
+    )
     groovist_threshold: dict[str, GroovistThreshold] = field(default_factory=dict)
     calibration_subset: dict[str, str] = field(
         default_factory=lambda: {
@@ -386,7 +403,13 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("data.max_image_side must be > 0")
     if cfg.train.per_device_batch_size < 1 or cfg.train.grad_accum < 1:
         raise ConfigError("train.per_device_batch_size and train.grad_accum must be >= 1")
-    for key in ("groovist_threshold", "obj_threshold", "calibration_subset", "final_split"):
+    for key in (
+        "groovist_threshold",
+        "obj_threshold",
+        "obj_skip_ids",
+        "calibration_subset",
+        "final_split",
+    ):
         bad = [d for d in getattr(cfg.eval, key) if d not in DATASETS]
         if bad:
             raise ConfigError(f"eval.{key}: unknown dataset(s) {bad}; expected {list(DATASETS)}")
