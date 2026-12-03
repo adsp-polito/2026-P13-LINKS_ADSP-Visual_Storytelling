@@ -224,12 +224,16 @@ def test_evaluate_scores_halluc_ner_and_writes_spans(
     tmp_path, story_dict, generated_dict, monkeypatch
 ):
     stories = {"s1": "Maria went to New York in 1998. Maria smiled.", "s2": "A dog ran."}
-    cfg, gens = _setup(tmp_path, story_dict, generated_dict, monkeypatch, stories)
+    cfg, gens = _setup(
+        tmp_path, story_dict, generated_dict, monkeypatch, stories, "halluc_ner,halluc_ner_any"
+    )
     out = evaluate(cfg, [gens])
     with out.open(encoding="utf-8", newline="") as f:
         rows = {r["id"]: r for r in csv.DictReader(f)}
     assert rows["s1"]["halluc_ner"] == "3.0"
     assert rows["s2"]["halluc_ner"] == "0.0"
+    assert rows["s1"]["halluc_ner_any"] == "1.0"
+    assert rows["s2"]["halluc_ner_any"] == "0.0"
     assert [(r["id"], r["text"], r["source"]) for r in _spans(cfg)] == [
         ("s1", "maria", "name_list"),
         ("s1", "new york", "place_list"),

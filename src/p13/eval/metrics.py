@@ -167,10 +167,22 @@ def derive_dhm(
 
 def halluc_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """1 if ``halluc_ner`` or the object check finds at least one hallucination, else 0.
-    Its mean over a group is the **hallucination rate** used in the decision rule."""
+
+    An extra column, **not** in the decision rule: the object threshold misses about 1 in 10
+    real objects by design, so a story with more objects gets 1 more often even when nothing is
+    invented. The decision rule uses ``halluc_ner_any`` and the pooled ``halluc_obj_share``.
+    """
     from p13.eval import hallucination as hl
 
     return hl.any_scores(gens, refs, cfg)
+
+
+def halluc_ner_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
+    """1 if ``halluc_ner`` finds at least one invented name, place or date, else 0. Its mean
+    over a group is the name / place / date hallucination rate used in the decision rule."""
+    from p13.eval import hallucination as hl
+
+    return hl.ner_any_scores(gens, cfg)
 
 
 def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
@@ -577,6 +589,7 @@ METRICS: dict[str, Callable[[list[GeneratedStory], Refs, ExperimentConfig], Scor
     "rovist_nr": rovist_nr,
     "halluc_any": halluc_any,
     "halluc_ner": halluc_ner,
+    "halluc_ner_any": halluc_ner_any,
     "halluc_obj_share": halluc_obj_share,
     "n_objects": n_objects,
     "clipscore": clipscore,

@@ -187,7 +187,7 @@ def test_evaluate_stub_metric_raises_not_implemented(tmp_path, story_dict, gener
 
 
 def test_metrics_have_the_evaluation_md_names():
-    new = {"halluc_any", "halluc_ner", "halluc_obj_share", "n_objects"}
+    new = {"halluc_any", "halluc_ner", "halluc_ner_any", "halluc_obj_share", "n_objects"}
     assert set(metrics.METRICS) >= new
     assert "hallucination_rate" not in metrics.METRICS
     assert set(metrics.DERIVED_METRICS) == {"dhm_g", "dhm_c", "dhm_nr", "dhm"}

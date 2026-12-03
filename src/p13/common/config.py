@@ -156,10 +156,11 @@ class EvalSection:
             "dhm_c",
             "dhm_nr",
             "dhm",
-            "halluc_any",
-            "halluc_ner",
+            "halluc_ner_any",
             "halluc_obj_share",
             "n_objects",
+            "halluc_ner",
+            "halluc_any",
             # supporting
             "clipscore",
             "distinct_2",

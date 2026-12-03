@@ -21,8 +21,13 @@ VIST placeholder ("male", "female", "location", "organization": the dataset's ma
 
 Every counted span is written to ``<run_dir>/halluc_ner_spans.jsonl`` for error analysis.
 
+``halluc_ner_any`` is 1 if ``halluc_ner`` finds at least one invented specific, else 0. Its
+mean over a group is the name / place / date hallucination rate of the decision rule; it doesn't
+grow with the number of objects a story mentions.
+
 ``halluc_any`` is 1 if ``halluc_ner`` or the object check (:mod:`p13.eval.objects`) finds at
-least one hallucination, else 0.
+least one hallucination, else 0. An extra column only, not in the decision rule: the object
+check misses about 1 in 10 real objects by design, so ``halluc_any`` grows with story length.
 """
 
 from __future__ import annotations
@@ -191,6 +196,11 @@ def ner_scores(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, f
     if _ner_last is None or _ner_last[0] is not gens or _ner_last[1] is not cfg:
         _ner_last = (gens, cfg, _ner_group(gens, cfg))
     return _ner_last[2]
+
+
+def ner_any_scores(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, float]:
+    """``halluc_ner_any`` per story: 1.0 if a name, place or date is found."""
+    return {key: float(n > 0) for key, n in ner_scores(gens, cfg).items()}
 
 
 def any_scores(gens: list[GeneratedStory], refs: Any, cfg: ExperimentConfig) -> dict[Any, float]:
