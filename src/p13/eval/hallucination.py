@@ -1,4 +1,4 @@
-"""Hallucination checks that need no images: invented names, places and specific dates.
+"""Hallucination checks: invented names, places and dates (``halluc_ner``) and ``halluc_any``.
 
 ``halluc_ner`` counts the distinct invented specifics of a story, found on the lower-cased text
 by three sources merged by text:
@@ -11,6 +11,9 @@ by three sources merged by text:
    weekdays, seasons, relative time, ages and a bare month name don't count.
 
 Every counted span is written to ``<run_dir>/halluc_ner_spans.jsonl`` for error analysis.
+
+``halluc_any`` is 1 if ``halluc_ner`` or the object check (:mod:`p13.eval.objects`) finds at
+least one hallucination, else 0.
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ DATE_PATTERNS = (
 )
 HOLIDAY_PATTERNS = (re.compile(r"\b(?:4th|fourth)\s+of\s+july\b"),)
 
-Token = tuple[str, str]
+Token = tuple[str, str, str]
 
 
 @dataclass(frozen=True)
@@ -92,10 +95,10 @@ def find_listed(
     while i < len(tokens):
         for n in range(min(longest, len(tokens) - i), 0, -1):
             window = tokens[i : i + n]
-            phrase = " ".join(word for word, _ in window)
+            phrase = " ".join(word for word, *_ in window)
             if phrase not in listed:
                 continue
-            if any(pos == "PROPN" for _, pos in window) or phrase not in common:
+            if any(pos == "PROPN" for _, pos, _ in window) or phrase not in common:
                 spans.append(Span(phrase, listed[phrase]))
                 i += n
                 break
@@ -135,8 +138,28 @@ def _contains(date: str, phrase: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(' '.join(phrase.split()))}(?!\w)", date) is not None
 
 
+_ner_last: tuple[list[GeneratedStory], ExperimentConfig, dict[Any, float]] | None = None
+
+
 def ner_scores(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, float]:
-    """``halluc_ner`` per story: the number of distinct invented specifics."""
+    """``halluc_ner`` per story, computed once per group within one ``evaluate`` run (so
+    ``halluc_any`` reuses it and the span file gets each span once)."""
+    global _ner_last
+    if _ner_last is None or _ner_last[0] is not gens or _ner_last[1] is not cfg:
+        _ner_last = (gens, cfg, _ner_group(gens, cfg))
+    return _ner_last[2]
+
+
+def any_scores(gens: list[GeneratedStory], refs: Any, cfg: ExperimentConfig) -> dict[Any, float]:
+    """``halluc_any`` per story: 1.0 if a name, place, date or missing object is found."""
+    from p13.eval import objects
+
+    ner = ner_scores(gens, cfg)
+    missing = objects.detection(gens, refs, cfg).missing
+    return {g.key: float(ner[g.key] > 0 or missing[g.key] > 0) for g in gens}
+
+
+def _ner_group(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, float]:
     from p13.eval.groovist import load_lexicon
 
     backend = load_ner_backend(cfg.eval.spacy_model)
@@ -195,12 +218,15 @@ class _SpacyBackend:
     def __init__(self, spacy_model: str) -> None:
         import spacy
 
-        log.info("halluc_ner: loading %s", spacy_model)
+        log.info("hallucination checks: loading %s", spacy_model)
         self._nlp = spacy.load(spacy_model)
+        self._parsed: dict[str, Parsed] = {}
 
     def parse(self, text: str) -> Parsed:
-        doc = self._nlp(text)
-        return Parsed(
-            tokens=[(t.lower_, t.pos_) for t in doc],
-            ents=[(e.text, e.label_) for e in doc.ents],
-        )
+        if text not in self._parsed:
+            doc = self._nlp(text)
+            self._parsed[text] = Parsed(
+                tokens=[(t.lower_, t.pos_, t.lemma_.lower()) for t in doc],
+                ents=[(e.text, e.label_) for e in doc.ents],
+            )
+        return self._parsed[text]

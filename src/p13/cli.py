@@ -5,6 +5,7 @@
     p13-train    --config CFG                                LoRA / QLoRA adapter
     p13-eval     --config CFG --stories FILE [FILE ...] [--with-human]   metrics → scores CSV
     p13-eval     --config CFG --calibrate-groovist        GROOViST threshold per dataset
+    p13-eval     --config CFG --calibrate-objects         object-check threshold per dataset
 
 Common flags: ``--set key.sub=value`` (repeatable) to override the config,
 ``--dry-run`` to print the resolved config and exit.
@@ -118,6 +119,11 @@ def _eval(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
 
         calibrate(cfg)
         return
+    if args.calibrate_objects:
+        from p13.eval.objects import calibrate as calibrate_objects
+
+        calibrate_objects(cfg)
+        return
     from p13.eval.metrics import evaluate
 
     if args.ignore_threshold_mismatch:
@@ -139,6 +145,11 @@ def eval_main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fix eval.groovist_threshold per dataset on eval.calibration_subset and exit",
     )
+    what.add_argument(
+        "--calibrate-objects",
+        action="store_true",
+        help="fix eval.obj_threshold per dataset on eval.calibration_subset and exit",
+    )
     p.add_argument(
         "--with-human",
         action="store_true",
@@ -147,11 +158,12 @@ def eval_main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--ignore-threshold-mismatch",
         action="store_true",
-        help="quick local tests only: score GROOViST even if its settings differ from the "
-        "calibration (loud warning, recorded in groovist_settings.json)",
+        help="quick local tests only: score GROOViST and the object check even if their "
+        "settings differ from the calibration (loud warning)",
     )
     args = p.parse_args(argv)
-    if args.calibrate_groovist and (args.with_human or args.ignore_threshold_mismatch):
+    calibrating = args.calibrate_groovist or args.calibrate_objects
+    if calibrating and (args.with_human or args.ignore_threshold_mismatch):
         p.error("--with-human and --ignore-threshold-mismatch go with --stories")
     return _run(args, "eval", _eval)
 

@@ -168,7 +168,9 @@ def derive_dhm(
 def halluc_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """1 if ``halluc_ner`` or the object check finds at least one hallucination, else 0.
     Its mean over a group is the **hallucination rate** used in the decision rule."""
-    raise _todo("halluc_any")
+    from p13.eval import hallucination as hl
+
+    return hl.any_scores(gens, refs, cfg)
 
 
 def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
@@ -181,20 +183,25 @@ def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) ->
 
 
 def halluc_obj_share(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Share of mentioned objects (spaCy nouns) that an open-vocabulary detector
-    (OWLv2 / Grounding DINO) doesn't find in any image of the sequence (CHAIR-style).
+    """Share of mentioned objects (concrete spaCy nouns) that the open-vocabulary detector
+    OWLv2 doesn't find in any image of the sequence (CHAIR-style).
 
     **Empty** (no key / NaN), not 0, when a story mentions no objects: 0 would reward saying
     nothing. The report pools it per group as in CHAIR: all hallucinated objects / all
-    mentioned objects, i.e. sum(share × ``n_objects``) / sum(``n_objects``).
+    mentioned objects, i.e. sum(share × ``n_objects``) / sum(``n_objects``). Details in
+    :mod:`p13.eval.objects`.
     """
-    raise _todo("halluc_obj_share")
+    from p13.eval import objects
+
+    return objects.detection(gens, refs, cfg).share
 
 
 def n_objects(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Number of objects (spaCy nouns) the story mentions: the denominator of
+    """Number of objects (concrete spaCy nouns) the story mentions: the denominator of
     ``halluc_obj_share``. A count the report needs for pooling, not a score."""
-    raise _todo("n_objects")
+    from p13.eval import objects
+
+    return objects.n_objects_scores(gens, cfg)
 
 
 # ---------------------------------------------------------------- supporting
@@ -591,6 +598,7 @@ RUN_SIDE_FILES: tuple[str, ...] = (
     "groovist_phrases.jsonl",
     "groovist_settings.json",
     "halluc_ner_spans.jsonl",
+    "halluc_objects.jsonl",
 )
 
 HUMAN_MODEL = "human"

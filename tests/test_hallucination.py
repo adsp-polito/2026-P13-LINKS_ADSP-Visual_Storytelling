@@ -34,7 +34,7 @@ class FakeBackend:
         self.texts.append(text)
         words = text.replace(".", " .").replace(",", " ,").split()
         return Parsed(
-            tokens=[(w, self.pos.get(w, "NOUN")) for w in words],
+            tokens=[(w, self.pos.get(w, "NOUN"), w) for w in words],
             ents=self.ents.get(text, []),
         )
 
@@ -75,13 +75,13 @@ def test_find_dates_counts_overlapping_matches_once():
 
 def test_listed_phrase_counts_if_propn_or_not_a_common_word():
     tokens = [
-        ("maria", "NOUN"),
-        ("will", "AUX"),
-        ("go", "VERB"),
-        ("to", "ADP"),
-        ("paris", "NOUN"),
-        ("and", "CCONJ"),
-        ("will", "PROPN"),
+        ("maria", "NOUN", "maria"),
+        ("will", "AUX", "will"),
+        ("go", "VERB", "go"),
+        ("to", "ADP", "to"),
+        ("paris", "NOUN", "paris"),
+        ("and", "CCONJ", "and"),
+        ("will", "PROPN", "will"),
     ]
     assert find_listed(tokens, LISTED, COMMON) == [
         Span("maria", "name_list"),
@@ -90,7 +90,7 @@ def test_listed_phrase_counts_if_propn_or_not_a_common_word():
 
 
 def test_listed_phrases_match_longest_first():
-    tokens = [("new", "ADJ"), ("york", "NOUN"), ("is", "AUX"), ("big", "ADJ")]
+    tokens = [(w, pos, w) for w, pos in [("new", "ADJ"), ("york", "NOUN"), ("is", "AUX")]]
     assert find_listed(tokens, {**LISTED, "york": "place_list"}, COMMON) == [
         Span("new york", "place_list")
     ]
