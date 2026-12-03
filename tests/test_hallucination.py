@@ -136,6 +136,33 @@ def test_a_number_counting_a_plural_noun_is_not_a_date():
     assert invented_specifics(text, backend, LISTED, COMMON) == [Span("1998", "date")]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("mom", True),
+        ("the man", True),
+        ("my grandpa 's", True),
+        ("sunday", True),
+        ("the location monument", True),
+        ("male", True),
+        ("maria", False),
+        ("new york", False),
+        ("uncle bob", False),
+    ],
+)
+def test_is_not_a_name(text, expected):
+    assert hl.is_not_a_name(text) is expected
+
+
+def test_role_words_weekdays_and_placeholders_are_not_names():
+    text = "mom and maria met on sunday at the location monument."
+    backend = FakeBackend(
+        ents={text: [("mom", "PERSON"), ("maria", "PERSON"), ("the location monument", "FAC")]}
+    )
+    names = {**LISTED, "sunday": "name_list"}
+    assert invented_specifics(text, backend, names, COMMON) == [Span("maria", "PERSON")]
+
+
 def test_invented_specifics_ignores_other_entity_labels():
     text = "the dog ran on the beach on the weekend."
     backend = FakeBackend(ents={text: [("the beach", "ORG"), ("the weekend", "DATE")]})
