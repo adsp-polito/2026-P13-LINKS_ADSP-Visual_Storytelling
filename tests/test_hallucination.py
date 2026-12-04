@@ -188,6 +188,43 @@ def test_role_words_weekdays_and_placeholders_are_not_names():
     assert invented_specifics(text, backend, names, COMMON) == [Span("maria", "PERSON")]
 
 
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("T.J.", "t.j"),
+        ("t.j .", "t.j"),
+        ("Jean-Luc", "jean-luc"),
+        ("jean - luc", "jean-luc"),
+        ("O’Neil", "o'neil"),
+        ("  New   York ", "new york"),
+        ("st. louis", "st. louis"),
+    ],
+)
+def test_name_key_joins_what_spacy_splits(text, key):
+    assert hl.name_key(text) == key
+
+
+def test_find_listed_matches_names_with_initials_hyphens_and_curly_apostrophes():
+    listed = dict.fromkeys(["t.j", "jean-luc", "o'neil"], hl.CHARACTER_SOURCE)
+    pos = {"saw": "VERB", "at": "ADP", "and": "CCONJ", ".": "PUNCT", "-": "PUNCT"}
+    words = ["rick", "saw", "t.j", ".", "at", "home", "and", "jean", "-", "luc", "and", "o’neil"]
+    tokens = [(w, pos.get(w, "PROPN"), w) for w in words]
+    assert find_listed(tokens, listed, COMMON) == [
+        Span("t.j", hl.CHARACTER_SOURCE),
+        Span("jean-luc", hl.CHARACTER_SOURCE),
+        Span("o'neil", hl.CHARACTER_SOURCE),
+    ]
+
+
+def test_invented_specifics_counts_a_curly_apostrophe_name_once():
+    backend = FakeBackend(ents={"o'neil smiled .": [("o'neil", "PERSON")]})
+    names = {**LISTED, "o'neil": "name_list"}
+    assert invented_specifics("O’Neil smiled .", backend, names, COMMON) == [
+        Span("o'neil", "PERSON")
+    ]
+    assert backend.texts == ["o'neil smiled ."]
+
+
 def test_invented_specifics_ignores_other_entity_labels():
     text = "the dog ran on the beach on the weekend."
     backend = FakeBackend(ents={text: [("the beach", "ORG"), ("the weekend", "DATE")]})
@@ -289,8 +326,8 @@ def test_evaluate_removes_old_span_file_when_halluc_ner_is_not_asked(
 
 
 def test_character_names_drop_titles_and_odd_entries():
-    names = ["Rick", "Dr.", "MR", "T.J.", "Ilsa ", "", "Mary Jane", "O'Neil"]
-    assert hl.character_names(names) == ["rick", "t.j.", "ilsa", "o'neil"]
+    names = ["Rick", "Dr.", "MR", "T.J.", "Ilsa ", "", "Mary Jane", "O'Neil", "Jean-Luc", "O’Brien"]
+    assert hl.character_names(names) == ["rick", "t.j", "ilsa", "o'neil", "jean-luc", "o'brien"]
 
 
 def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, splits=("train", "val")):
@@ -316,7 +353,7 @@ def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, split
     )
     files = {
         "train": (
-            {"v1": ("Rick", "Dr."), "v2": ("Ilsa", "Grace"), "v3": ("Neo",)},
+            {"v1": ("Rick", "Dr."), "v2": ("Ilsa", "Grace"), "v3": ("Neo", "T.J.", "O’Neil")},
             {"v1": "tt1", "v2": "tt1", "v3": "tt2"},
         ),
         "val": ({"x1": ("Trinity",), "v1": ("Zed",)}, {"x1": "tt2", "v1": "tt9"}),
@@ -361,6 +398,23 @@ def test_vwp_character_names_of_the_movie_in_train_and_val_count(
         ("v1", "ilsa", "vwp_character"),
         ("v3", "neo", "vwp_character"),
         ("v3", "trinity", "vwp_character"),
+    ]
+
+
+def test_vwp_character_names_with_initials_or_curly_apostrophes_count(
+    tmp_path, story_dict, generated_dict, monkeypatch
+):
+    stories = {"v3": "T.J. waved. O'Neil smiled."}
+    cfg, gens = _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories)
+    ents = {"t.j. waved. o'neil smiled.": [("t.j.", "PERSON"), ("o'neil", "PERSON")]}
+    monkeypatch.setattr(hl, "load_ner_backend", lambda name: FakeBackend(ents=ents))
+    out = evaluate(cfg, [gens])
+    with out.open(encoding="utf-8", newline="") as f:
+        rows = {r["id"]: r for r in csv.DictReader(f)}
+    assert rows["v3"]["halluc_ner"] == "2.0"
+    assert [(r["text"], r["source"]) for r in _spans(cfg)] == [
+        ("t.j.", "vwp_character"),
+        ("o'neil", "vwp_character"),
     ]
 
 

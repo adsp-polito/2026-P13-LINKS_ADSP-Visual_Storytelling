@@ -22,6 +22,10 @@ characters, and the names are only used for checking, so this is no leakage): a 
 recognises the film and writes "rick" invents a name the shots don't show. They are matched like
 a listed name; titles ("dr.", "mr.") are dropped.
 
+Listed names, character names and the story are compared in one form (:func:`name_key`): "’"
+as "'", a hyphen spaCy splits off joined again ("jean-luc") and a final dot dropped ("t.j."),
+so names with initials, hyphens or a curly apostrophe also match.
+
 A name or place doesn't count if it is only family or role words ("mom", "the man", "grandpa",
 or VWP's rewrites "a person", "the first man": spaCy can tag these PERSON), a weekday ("sunday"
 is also a listed first name), or contains a VIST placeholder ("male", "female", "location",
@@ -101,6 +105,8 @@ NOT_NAME_WORDS = frozenset(_NOT_NAME_TEXT.split())
 _TITLE_TEXT = "dr mr mrs ms miss mx sir madam lord lady st prof sgt capt lt col gen rev"
 TITLES = frozenset(_TITLE_TEXT.split())
 CHARACTER_NAME = re.compile(r"[a-z][a-z.'’-]*")
+SPACED_HYPHEN = re.compile(r"\s*-\s*")
+TRAILING_DOT = re.compile(r"\s*\.$")
 
 Token = tuple[str, str, str]
 
@@ -143,13 +149,13 @@ def find_listed(
     token is a noun or proper noun, a single word is not an inflected form of a common word,
     and one of its tokens is tagged PROPN or the phrase is not a common English word.
     """
-    longest = max((len(phrase.split()) for phrase in listed), default=0)
+    longest = max((_token_count(phrase) for phrase in listed), default=0)
     spans: list[Span] = []
     i = 0
     while i < len(tokens):
         for n in range(min(longest, len(tokens) - i), 0, -1):
             window = tokens[i : i + n]
-            phrase = " ".join(word for word, *_ in window)
+            phrase = name_key(" ".join(word for word, *_ in window))
             if phrase in listed and _is_listed_name(window, phrase, common):
                 spans.append(Span(phrase, listed[phrase]))
                 i += n
@@ -157,6 +163,19 @@ def find_listed(
         else:
             i += 1
     return spans
+
+
+def name_key(text: str) -> str:
+    """The form a name is matched in: lower-cased, "’" as "'", spaCy's split hyphen joined
+    again ("jean - luc" -> "jean-luc") and a final dot dropped (spaCy splits "t.j." into "t.j"
+    and ".")."""
+    text = " ".join(text.lower().replace("’", "'").split())
+    return TRAILING_DOT.sub("", SPACED_HYPHEN.sub("-", text))
+
+
+def _token_count(phrase: str) -> int:
+    """Most spaCy tokens ``phrase`` can take: its words, each hyphen and a final dot."""
+    return len(phrase.split()) + 2 * phrase.count("-") + 1
 
 
 def _is_listed_name(window: list[Token], phrase: str, common: dict[str, float] | set[str]) -> bool:
@@ -180,7 +199,7 @@ def invented_specifics(
     one that is part of a longer name or place counts only as the longer one ("john" in
     "john smith"). A number that counts a plural noun ("1500 people") is not a date.
     """
-    text = story.lower()
+    text = story.lower().replace("’", "'")
     parsed = backend.parse(text)
     dates = [d for d in find_dates(text) if d not in parsed.counts]
     spans = [Span(_clean(t), label) for t, label in parsed.ents if label in NER_LABELS]
@@ -266,7 +285,7 @@ def _ner_group(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, f
         characters = story_characters(g, cfg.data.jsonl_dir)
         names = {**listed, **dict.fromkeys(characters, CHARACTER_SOURCE)}
         spans = [
-            Span(s.text, CHARACTER_SOURCE) if s.text in characters else s
+            Span(s.text, CHARACTER_SOURCE) if name_key(s.text) in characters else s
             for s in invented_specifics(g.story, backend, names, common)
         ]
         out[g.key] = float(len(spans))
@@ -304,12 +323,12 @@ def story_characters(g: GeneratedStory, jsonl_dir: str) -> frozenset[str]:
 
 
 def character_names(names: list[str]) -> list[str]:
-    """Lower-cased CSV character names that can be matched in a story, titles left out."""
+    """CSV character names in their :func:`name_key` form ("T.J." -> "t.j"), titles left out."""
     out = []
     for name in names:
         name = name.strip().lower()
         if CHARACTER_NAME.fullmatch(name) and name.replace(".", "") not in TITLES:
-            out.append(name)
+            out.append(name_key(name))
     return out
 
 
@@ -358,7 +377,7 @@ def _read_list(path: str, key: str) -> list[str]:
             f"(or set {key})"
         )
     lines = file.read_text(encoding="utf-8").splitlines()
-    return [" ".join(line.lower().split()) for line in lines if line.strip()]
+    return [name_key(line) for line in lines if line.strip()]
 
 
 @functools.lru_cache(maxsize=1)

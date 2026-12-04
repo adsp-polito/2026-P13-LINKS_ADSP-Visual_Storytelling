@@ -25,7 +25,9 @@ Pipeline for :func:`prepare`:
 5. Write ``data/processed/vwp_<split>.jsonl``, ``vwp_<split>_groups.tsv`` (id -> scene,
    for the cluster bootstrap in eval), ``vwp_<split>_movies.tsv`` (id -> movie, the CSV
    ``imdb_id``), ``vwp_<split>_characters.tsv`` (id -> the CSV character names, for the
-   hallucination check in eval; :func:`characters_path`) and the committed id lists, with
+   hallucination check in eval; :func:`characters_path`; these two list every CSV story, also
+   the dropped ones, because the names of a movie don't depend on its images) and the
+   committed id lists, with
    no movie in two sets (VWP itself splits by scene, not by movie): **test** =
    ``vwp_val_791`` (VWP val, one story per image sequence), **validation** =
    ``vwp_train_dev200`` (one story per scene, from a few train movies that are not in val)
@@ -699,10 +701,9 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
     write_groups(
         groups_path(cfg.data.jsonl_dir, "vwp", split), {r.id: scene_of[r.id] for r in records}
     )
-    write_groups(movies_path(cfg.data.jsonl_dir, split), {r.id: movie_of[r.id] for r in records})
-    characters_of = {s.story_id: s.characters for s in stories}
+    write_groups(movies_path(cfg.data.jsonl_dir, split), movie_of)
     write_characters(
-        characters_path(cfg.data.jsonl_dir, split), {r.id: characters_of[r.id] for r in records}
+        characters_path(cfg.data.jsonl_dir, split), {s.story_id: s.characters for s in stories}
     )
     _write_id_lists(cfg, split, records, drops, scene_of, movie_of, test_movies)
     return out_path

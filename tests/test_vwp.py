@@ -623,23 +623,27 @@ def test_prepare_train_drops_val_shots_and_keeps_val_movies_out_of_the_lists(tmp
 
 
 @pytest.mark.parametrize("split", ["val", "train"])
-def test_prepare_writes_characters_for_every_kept_story(tmp_path, split):
-    # Story "7" repeats story "6" (same shots, same text): dropped, so not in the file.
+def test_prepare_writes_characters_and_movies_for_every_csv_story(tmp_path, split):
+    # Story "7" repeats story "6" (same shots, same text) and story "8" lacks an image: both
+    # are dropped from the JSONL, but their names still belong to the movie.
     extra = (
         _row("5", "C", [11, 12, 13], movie="tt0000002", chars=("Rick", "{}", "Ilsa")),
         _row("6", "D", [14, 15, 16], movie="tt0000002", chars=("Dr.", "Neo")),
         _row("7", "D", [14, 15, 16], movie="tt0000002", chars=("Ghost",)),
+        _row("8", "G", [31, 32, 33], movie="tt0000002", chars=("Trinity",)),
     )
     _write_split(tmp_path, split, extra=extra)
+    image = image_key(_url(32, movie="tt0000002"))
+    (tmp_path / "raw" / "vwp" / "images" / split / f"{image}.jpg").unlink()
     if split == "train":
         _write_val_csv(tmp_path, [50, 51, 52])
 
     out = prepare(_cfg(tmp_path), split)
 
-    ids = [r.id for r in read_jsonl(out, StoryRecord)]
-    assert ids == ["0", "1", "2", "3", "5", "6"]
-    characters = read_characters(characters_path(tmp_path / "processed", split))
-    assert list(characters) == ids  # same ids, same order as the JSONL
+    assert [r.id for r in read_jsonl(out, StoryRecord)] == ["0", "1", "2", "3", "5", "6"]
+    processed = tmp_path / "processed"
+    characters = read_characters(characters_path(processed, split))
+    assert list(characters) == ["0", "1", "2", "3", "5", "6", "7", "8"]  # CSV order
     assert characters == {
         "0": [],
         "1": [],
@@ -647,6 +651,12 @@ def test_prepare_writes_characters_for_every_kept_story(tmp_path, split):
         "3": [],
         "5": ["Rick", "Ilsa"],
         "6": ["Dr.", "Neo"],
+        "7": ["Ghost"],
+        "8": ["Trinity"],
+    }
+    assert read_groups(processed / f"vwp_{split}_movies.tsv") == {
+        **dict.fromkeys(["0", "1", "2", "3"], "tt0000001"),
+        **dict.fromkeys(["5", "6", "7", "8"], "tt0000002"),
     }
 
 

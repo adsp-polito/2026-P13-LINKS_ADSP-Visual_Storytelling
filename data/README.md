@@ -76,9 +76,15 @@ VWP scene or the VIST album) for the cluster bootstrap in eval. It is gitignored
 For VWP it also writes `vwp_<split>_movies.tsv` (same format; the group is the movie, CSV
 `imdb_id`) and `vwp_<split>_characters.tsv` (`id`, `characters`: the story's CSV
 `char0`–`char4` names joined by `|`, as written, repeats removed; empty if the story has
-none), for the hallucination check in eval. Same ids and order as the JSONL; find and read it
+none), for the hallucination check in eval. Both list every story of the CSV in CSV order, also
+the ones the JSONL drops (a missing image doesn't change a movie's names); find and read them
 with `characters_path()` and `read_characters()` in `p13.data.vwp`. A few entries are titles,
 not names (e.g. `Dr.`).
+
+Eval of any VWP split needs all four files, `vwp_{train,val}_{characters,movies}.tsv`: a
+story is checked against the names of its whole movie in train and val together. So run
+`p13-prepare` for VWP train and val before eval, and copy all four with the JSONL when the
+processed data moves to another machine (e.g. Colab).
 
 ## Licensing / GDPR
 
