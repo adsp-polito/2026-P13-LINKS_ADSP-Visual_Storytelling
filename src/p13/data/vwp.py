@@ -24,11 +24,13 @@ Pipeline for :func:`prepare`:
 4. Resize images to long side ≤ ``cfg.data.max_image_side`` into ``data/images/vwp/<split>/``.
 5. Write ``data/processed/vwp_<split>.jsonl``, ``vwp_<split>_groups.tsv`` (id -> scene,
    for the cluster bootstrap in eval), ``vwp_<split>_movies.tsv`` (id -> movie, the CSV
-   ``imdb_id``) and the committed id lists, with no movie in two sets (VWP itself splits
-   by scene, not by movie): **test** = ``vwp_val_791`` (VWP val, one story per image
-   sequence), **validation** = ``vwp_train_dev200`` (one story per scene, from a few train
-   movies that are not in val) and **train** = ``vwp_train_<n>`` (every kept story of the
-   other train movies that are not in val). See :func:`_write_id_lists`.
+   ``imdb_id``), ``vwp_<split>_characters.tsv`` (id -> the CSV character names, for the
+   hallucination check in eval; :func:`characters_path`) and the committed id lists, with
+   no movie in two sets (VWP itself splits by scene, not by movie): **test** =
+   ``vwp_val_791`` (VWP val, one story per image sequence), **validation** =
+   ``vwp_train_dev200`` (one story per scene, from a few train movies that are not in val)
+   and **train** = ``vwp_train_<n>`` (every kept story of the other train movies that are
+   not in val). See :func:`_write_id_lists`.
 
 The test split is blind (the CSV has images but no stories), so :func:`prepare` refuses it.
 """
@@ -320,6 +322,7 @@ class RawStory:
     aligned: bool = True  # links and texts both fill slots 0..n-1 with no gap
     listed_shots: frozenset[Shot] = frozenset()  # (movie, shot) of each img_id_list entry
     movie_id: str = ""  # CSV imdb_id, e.g. "tt0047396": the movie of every image
+    characters: tuple[str, ...] = ()  # CSV char0..char4 as written, empty cells and repeats out
 
 
 def read_csv(path: Path) -> list[RawStory]:
@@ -365,6 +368,7 @@ def read_csv(path: Path) -> list[RawStory]:
                         m.groups() for x in listed if (m := _LISTED_SHOT_RE.match(x))
                     ),
                     movie_id=movie_id,
+                    characters=tuple(dict.fromkeys(names)),
                 )
             )
     return stories
@@ -472,6 +476,39 @@ def movies_path(jsonl_dir: str | Path, split: str) -> Path:
     Same format as the groups file (``id<TAB>group`` header), so ``read_groups`` reads it.
     """
     return Path(jsonl_dir) / f"vwp_{split}_movies.tsv"
+
+
+def characters_path(jsonl_dir: str | Path, split: str) -> Path:
+    """``<jsonl_dir>/vwp_<split>_characters.tsv``: story id -> its character names.
+
+    Names come from the CSV ``char0..char4`` as written (e.g. "Rick", "T.J.", or a title
+    such as "Dr."), so eval can spot a movie character name the model invented. A line
+    is ``id<TAB>name|name|...`` after an ``id<TAB>characters`` header; a story without
+    names has an empty column. Read it with :func:`read_characters`.
+    """
+    return Path(jsonl_dir) / f"vwp_{split}_characters.tsv"
+
+
+def write_characters(path: str | Path, characters: dict[str, tuple[str, ...]]) -> None:
+    """Write :func:`characters_path` lines in the given order (like ``write_groups``)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["id\tcharacters\n", *(f"{i}\t{'|'.join(n)}\n" for i, n in characters.items())]
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def read_characters(path: str | Path) -> dict[str, list[str]]:
+    """Inverse of :func:`write_characters`; an empty column gives ``[]``."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] != "id\tcharacters":
+        raise ValueError(f"{path}: expected an 'id<TAB>characters' header")
+    out: dict[str, list[str]] = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        story_id, names = line.split("\t", 1)
+        out[story_id] = names.split("|") if names else []
+    return out
 
 
 def pick_validation_movies(
@@ -663,5 +700,9 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
         groups_path(cfg.data.jsonl_dir, "vwp", split), {r.id: scene_of[r.id] for r in records}
     )
     write_groups(movies_path(cfg.data.jsonl_dir, split), {r.id: movie_of[r.id] for r in records})
+    characters_of = {s.story_id: s.characters for s in stories}
+    write_characters(
+        characters_path(cfg.data.jsonl_dir, split), {r.id: characters_of[r.id] for r in records}
+    )
     _write_id_lists(cfg, split, records, drops, scene_of, movie_of, test_movies)
     return out_path
