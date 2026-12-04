@@ -364,7 +364,7 @@ class _OwlDetector:
 
             with Image.open(image_path) as im:
                 image = gv.shrink(im.convert("RGB"), self._side)
-            inputs = self._proc(text=[todo], images=image, return_tensors="pt")
+            inputs = self._proc(text=[todo], images=image, truncation=True, return_tensors="pt")
             with self._torch.no_grad():
                 out = self._owl(
                     **{
