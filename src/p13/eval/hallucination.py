@@ -15,9 +15,11 @@ sources, merged by text:
    weekdays, seasons, relative time, ages, a bare month name, an amount after "$" and a count
    of a plural noun ("1500 people") don't count.
 
-A name or place doesn't count if it is only family or role words ("mom", "the man", "grandpa":
-spaCy often tags these PERSON), a weekday ("sunday" is also a listed first name), or contains a
-VIST placeholder ("male", "female", "location", "organization": the dataset's masked names).
+A name or place doesn't count if it is only family or role words ("mom", "the man", "grandpa",
+or VWP's rewrites "a person", "the first man": spaCy can tag these PERSON), a weekday ("sunday"
+is also a listed first name), or contains a VIST placeholder ("male", "female", "location",
+"organization": the dataset's masked names). A possessive "'s" is dropped first, written with
+or without a space ("grandpa's", "grandpa 's").
 
 Every counted span is written to ``<run_dir>/halluc_ner_spans.jsonl`` for error analysis.
 
@@ -68,12 +70,20 @@ HOLIDAY_PATTERNS = (
 )
 NAME_POS = frozenset({"NOUN", "PROPN"})
 VIST_PLACEHOLDERS = frozenset({"male", "female", "location", "organization"})
-FILLER_WORDS = frozenset({"the", "a", "an", "my", "our", "his", "her", "their", "your", "'s"})
+POSSESSIVE = re.compile(r"['’]s$")
+_FILLER_TEXT = """
+    the a an my our his her their your another other
+    first second third fourth fifth sixth seventh eighth ninth tenth
+    """
+FILLER_WORDS = frozenset(_FILLER_TEXT.split())
 _NOT_NAME_TEXT = """
     mom mommy mum mother ma mama dad daddy father pa papa grandma grandpa granny gran granda
     grandad granddad grandmother grandfather nana nan nanna aunt auntie aunty uncle cousin
     brother sister son daughter grandson granddaughter niece nephew wife husband bride groom
-    baby man woman boy girl guy lady kid friend family
+    baby man woman boy girl guy lady kid friend family person parent grandparent child
+    moms dads grandmas grandpas aunts uncles cousins brothers sisters sons daughters wives
+    husbands babies men women boys girls guys ladies kids friends families people parents
+    grandparents children
     monday tuesday wednesday thursday friday saturday sunday
     """
 NOT_NAME_WORDS = frozenset(_NOT_NAME_TEXT.split())
@@ -159,7 +169,7 @@ def invented_specifics(
     text = story.lower()
     parsed = backend.parse(text)
     dates = [d for d in find_dates(text) if d not in parsed.counts]
-    spans = [Span(t.lower(), label) for t, label in parsed.ents if label in NER_LABELS]
+    spans = [Span(_clean(t), label) for t, label in parsed.ents if label in NER_LABELS]
     spans += find_listed(parsed.tokens, listed, common)
     spans = [s for s in spans if not is_not_a_name(s.text)]
     spans = [s for s in spans if not any(_contains(d, s.text) for d in dates)]
@@ -177,11 +187,17 @@ def invented_specifics(
 
 def is_not_a_name(text: str) -> bool:
     """True for family or role words, weekdays and spans with a VIST placeholder."""
-    words = text.split()
+    words = _clean(text).split()
     if VIST_PLACEHOLDERS.intersection(words):
         return True
     content = [w for w in words if w not in FILLER_WORDS]
     return bool(content) and all(w in NOT_NAME_WORDS for w in content)
+
+
+def _clean(text: str) -> str:
+    """Lower-cased words of ``text`` with a possessive "'s" / "’s" dropped."""
+    words = (POSSESSIVE.sub("", w) for w in text.lower().split())
+    return " ".join(w for w in words if w)
 
 
 def _drop_contained(spans: list[Span]) -> list[Span]:

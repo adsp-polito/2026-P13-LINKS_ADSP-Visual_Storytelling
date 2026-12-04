@@ -130,6 +130,13 @@ def test_a_name_inside_a_date_counts_only_as_the_date():
     assert invented_specifics(text, backend, names, COMMON) == [Span("june 1998", "date")]
 
 
+def test_a_possessive_is_dropped_from_a_name():
+    text = "we saw john's car and john."
+    backend = FakeBackend(ents={text: [("john's", "PERSON")]})
+    names = {**LISTED, "john": "name_list"}
+    assert invented_specifics(text, backend, names, COMMON) == [Span("john", "PERSON")]
+
+
 def test_a_name_inside_a_longer_name_counts_once():
     text = "john smith met mary jane and john."
     backend = FakeBackend(ents={text: [("john smith", "PERSON"), ("mary jane", "PERSON")]})
@@ -152,6 +159,14 @@ def test_a_number_counting_a_plural_noun_is_not_a_date():
         ("mom", True),
         ("the man", True),
         ("my grandpa 's", True),
+        ("my grandpa's", True),
+        ("mom’s", True),
+        ("the location's", True),
+        ("a person", True),
+        ("the first man", True),
+        ("another woman", True),
+        ("the kids", True),
+        ("john's", False),
         ("sunday", True),
         ("the location monument", True),
         ("male", True),
