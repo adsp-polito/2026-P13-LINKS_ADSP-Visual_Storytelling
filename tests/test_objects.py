@@ -360,3 +360,45 @@ def test_threshold_line_loads_back_into_the_config():
 def test_config_rejects_bad_object_settings(override, message):
     with pytest.raises(ConfigError, match=message):
         load_config("configs/e0_zeroshot.yaml", [override])
+
+
+def test_groovist_and_the_object_check_share_one_owlv2(monkeypatch):
+    import sys
+    import types
+
+    loads = []
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeOwl:
+        @staticmethod
+        def from_pretrained(name, dtype=None):
+            loads.append((name, dtype))
+            return FakeModel()
+
+    class FakePretrained:
+        @staticmethod
+        def from_pretrained(name, dtype=None):
+            return FakeModel()
+
+    fake_transformers = types.SimpleNamespace(
+        Owlv2ForObjectDetection=FakeOwl,
+        Owlv2Processor=FakePretrained,
+        CLIPModel=FakePretrained,
+        CLIPProcessor=FakePretrained,
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(float32="f32"))
+    monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=lambda name: None))
+    gv.load_owl.cache_clear()
+    detector = objects._OwlDetector("owl", 448, "cpu", "float32")
+    backend = gv._ModelBackend("nlp", "clip", "owl", 10, 448, "cpu", "float32")
+    gv.load_owl.cache_clear()
+    assert loads == [("owl", "f32")]
+    assert detector._owl is backend._owl
+    assert detector._proc is backend._owl_proc

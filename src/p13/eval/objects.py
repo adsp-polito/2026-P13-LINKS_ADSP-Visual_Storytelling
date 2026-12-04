@@ -342,19 +342,12 @@ def _load_detector(region_model: str, max_image_side: int, device: str, dtype: s
 class _OwlDetector:
     def __init__(self, region_model: str, max_image_side: int, device: str, dtype: str) -> None:
         import torch
-        from transformers import Owlv2ForObjectDetection, Owlv2Processor
 
-        log.info("objects: loading %s on %s in %s", region_model, device, dtype)
         self._torch = torch
         self.device = device
         self._dtype = getattr(torch, dtype)
         self._side = max_image_side
-        self._owl = (
-            Owlv2ForObjectDetection.from_pretrained(region_model, dtype=self._dtype)
-            .to(device)
-            .eval()
-        )
-        self._proc = Owlv2Processor.from_pretrained(region_model)
+        self._owl, self._proc = gv.load_owl(region_model, device, dtype)
         self._cache: dict[tuple[str, str], float] = {}
 
     def scores(self, image_path: str, queries: list[str]) -> list[float]:
