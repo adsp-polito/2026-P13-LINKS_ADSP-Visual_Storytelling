@@ -16,9 +16,11 @@ sources, merged by text:
    of a plural noun ("1500 people") don't count.
 
 VWP stories also check the movie's character names (CSV ``char0``–``char4`` of every story of
-the same movie in that split, from ``p13-prepare``'s ``vwp_<split>_characters.tsv`` and
-``vwp_<split>_movies.tsv``): a model that recognises the film and writes "rick" invents a name
-the shots don't show. They are matched like a listed name; titles ("dr.", "mr.") are dropped.
+the same movie in VWP train and val, from ``p13-prepare``'s ``vwp_<split>_characters.tsv`` and
+``vwp_<split>_movies.tsv``; most test movies also have train stories that name more
+characters, and the names are only used for checking, so this is no leakage): a model that
+recognises the film and writes "rick" invents a name the shots don't show. They are matched like
+a listed name; titles ("dr.", "mr.") are dropped.
 
 A name or place doesn't count if it is only family or role words ("mom", "the man", "grandpa",
 or VWP's rewrites "a person", "the first man": spaCy can tag these PERSON), a weekday ("sunday"
@@ -59,6 +61,7 @@ NAME_SOURCE = "name_list"
 PLACE_SOURCE = "place_list"
 DATE_SOURCE = "date"
 CHARACTER_SOURCE = "vwp_character"
+VWP_CHARACTER_SPLITS = ("train", "val")
 
 _MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
 _DAY = r"\d{1,2}(?:st|nd|rd|th)?"
@@ -291,13 +294,13 @@ def story_characters(g: GeneratedStory, jsonl_dir: str) -> frozenset[str]:
     """Character names of the story's movie for a VWP story, else none."""
     if g.dataset != "vwp":
         return frozenset()
-    characters = load_vwp_characters(str(jsonl_dir), g.split)
-    if g.id not in characters:
+    characters = load_vwp_characters(str(jsonl_dir))
+    if (g.split, g.id) not in characters:
         raise ValueError(
             f"vwp {g.split} story {g.id} is not in the characters file of {jsonl_dir}: "
             "re-run p13-prepare for this split"
         )
-    return characters[g.id]
+    return characters[(g.split, g.id)]
 
 
 def character_names(names: list[str]) -> list[str]:
@@ -311,27 +314,32 @@ def character_names(names: list[str]) -> list[str]:
 
 
 @functools.lru_cache(maxsize=4)
-def load_vwp_characters(jsonl_dir: str, split: str) -> dict[str, frozenset[str]]:
-    """Story id -> the character names of every story of its movie in ``split``."""
+def load_vwp_characters(jsonl_dir: str) -> dict[tuple[str, str], frozenset[str]]:
+    """(split, story id) -> the character names of every story of its movie, over VWP train and
+    val together (both files are required)."""
     from p13.common.subset import read_groups
     from p13.data.vwp import characters_path, movies_path, read_characters
 
-    files = (characters_path(jsonl_dir, split), movies_path(jsonl_dir, split))
-    for file in files:
-        if not file.is_file():
-            raise FileNotFoundError(
-                f"{file} not found: halluc_ner needs the VWP character names, written by "
-                f"p13-prepare (re-run it for vwp {split})"
-            )
-    per_story = read_characters(files[0])
-    movie_of = read_groups(files[1])
-    missing = sorted(set(per_story) - set(movie_of))
-    if missing:
-        raise ValueError(f"{files[1]} has no movie for stories {missing[:5]}")
+    stories: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    for split in VWP_CHARACTER_SPLITS:
+        files = (characters_path(jsonl_dir, split), movies_path(jsonl_dir, split))
+        for file in files:
+            if not file.is_file():
+                raise FileNotFoundError(
+                    f"{file} not found: halluc_ner needs the VWP character names of train and "
+                    f"val, written by p13-prepare (re-run it for vwp {split})"
+                )
+        per_story = read_characters(files[0])
+        movie_of = read_groups(files[1])
+        missing = sorted(set(per_story) - set(movie_of))
+        if missing:
+            raise ValueError(f"{files[1]} has no movie for stories {missing[:5]}")
+        for story_id, names in per_story.items():
+            stories[(split, story_id)] = (movie_of[story_id], names)
     per_movie: dict[str, set[str]] = defaultdict(set)
-    for story_id, names in per_story.items():
-        per_movie[movie_of[story_id]].update(character_names(names))
-    return {i: frozenset(per_movie[movie_of[i]]) for i in per_story}
+    for movie, names in stories.values():
+        per_movie[movie].update(character_names(names))
+    return {key: frozenset(per_movie[movie]) for key, (movie, _) in stories.items()}
 
 
 @functools.lru_cache(maxsize=2)

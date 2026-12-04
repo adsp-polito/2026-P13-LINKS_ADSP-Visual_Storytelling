@@ -293,7 +293,7 @@ def test_character_names_drop_titles_and_odd_entries():
     assert hl.character_names(names) == ["rick", "t.j.", "ilsa", "o'neil"]
 
 
-def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, write_files=True):
+def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, splits=("train", "val")):
     from p13.common.subset import write_groups
     from p13.data.vwp import characters_path, movies_path, write_characters
 
@@ -314,12 +314,17 @@ def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, write
             for i, text in stories.items()
         ],
     )
-    if write_files:
-        write_characters(
-            characters_path(processed, "train"),
+    files = {
+        "train": (
             {"v1": ("Rick", "Dr."), "v2": ("Ilsa", "Grace"), "v3": ("Neo",)},
-        )
-        write_groups(movies_path(processed, "train"), {"v1": "tt1", "v2": "tt1", "v3": "tt2"})
+            {"v1": "tt1", "v2": "tt1", "v3": "tt2"},
+        ),
+        "val": ({"x1": ("Trinity",), "v1": ("Zed",)}, {"x1": "tt2", "v1": "tt9"}),
+    }
+    for split in splits:
+        characters, movies = files[split]
+        write_characters(characters_path(processed, split), characters)
+        write_groups(movies_path(processed, split), movies)
     hl.load_vwp_characters.cache_clear()
     monkeypatch.setattr(
         hl, "load_ner_backend", lambda name: FakeBackend(pos={"with": "ADP", "grace": "NOUN"})
@@ -336,11 +341,13 @@ def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, write
     ), tmp_path / "gens.jsonl"
 
 
-def test_vwp_character_names_of_the_movie_count(tmp_path, story_dict, generated_dict, monkeypatch):
+def test_vwp_character_names_of_the_movie_in_train_and_val_count(
+    tmp_path, story_dict, generated_dict, monkeypatch
+):
     stories = {
-        "v1": "rick and ilsa walk. neo waits.",
+        "v1": "rick and ilsa walk. neo and zed wait.",
         "v2": "she moved with grace. dr. no.",
-        "v3": "neo runs.",
+        "v3": "neo meets trinity.",
     }
     cfg, gens = _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories)
     out = evaluate(cfg, [gens])
@@ -348,17 +355,18 @@ def test_vwp_character_names_of_the_movie_count(tmp_path, story_dict, generated_
         rows = {r["id"]: r for r in csv.DictReader(f)}
     assert rows["v1"]["halluc_ner"] == "2.0"
     assert rows["v2"]["halluc_ner_any"] == "0.0"
-    assert rows["v3"]["halluc_ner"] == "1.0"
+    assert rows["v3"]["halluc_ner"] == "2.0"
     assert [(r["id"], r["text"], r["source"]) for r in _spans(cfg)] == [
         ("v1", "rick", "vwp_character"),
         ("v1", "ilsa", "vwp_character"),
         ("v3", "neo", "vwp_character"),
+        ("v3", "trinity", "vwp_character"),
     ]
 
 
 def test_vwp_needs_the_characters_file(tmp_path, story_dict, generated_dict, monkeypatch):
     cfg, gens = _vwp_setup(
-        tmp_path, story_dict, generated_dict, monkeypatch, {"v1": "rick."}, write_files=False
+        tmp_path, story_dict, generated_dict, monkeypatch, {"v1": "rick."}, splits=("train",)
     )
-    with pytest.raises(FileNotFoundError, match="p13-prepare"):
+    with pytest.raises(FileNotFoundError, match=r"vwp_val_characters\.tsv"):
         evaluate(cfg, [gens])
