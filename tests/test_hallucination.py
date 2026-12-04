@@ -286,3 +286,87 @@ def test_evaluate_removes_old_span_file_when_halluc_ner_is_not_asked(
     evaluate(cfg, [gens])
     assert not (cfg.run_dir / hl.NER_SPANS_FILE).exists()
     assert hl.NER_SPANS_FILE in RUN_SIDE_FILES
+
+
+def test_character_names_drop_titles_and_odd_entries():
+    names = ["Rick", "Dr.", "MR", "T.J.", "Ilsa ", "", "Mary Jane", "O'Neil"]
+    assert hl.character_names(names) == ["rick", "t.j.", "ilsa", "o'neil"]
+
+
+def _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories, splits=("train", "val")):
+    from p13.common.subset import write_groups
+    from p13.data.vwp import characters_path, movies_path, write_characters
+
+    processed = tmp_path / "processed"
+    write_jsonl(
+        processed / "vwp_train.jsonl",
+        [
+            StoryRecord.model_validate({**story_dict, "id": i, "dataset": "vwp", "split": "train"})
+            for i in ["v1", "v2", "v3"]
+        ],
+    )
+    write_jsonl(
+        tmp_path / "gens.jsonl",
+        [
+            GeneratedStory.model_validate(
+                {**generated_dict, "id": i, "dataset": "vwp", "split": "train", "story": text}
+            )
+            for i, text in stories.items()
+        ],
+    )
+    files = {
+        "train": (
+            {"v1": ("Rick", "Dr."), "v2": ("Ilsa", "Grace"), "v3": ("Neo",)},
+            {"v1": "tt1", "v2": "tt1", "v3": "tt2"},
+        ),
+        "val": ({"x1": ("Trinity",), "v1": ("Zed",)}, {"x1": "tt2", "v1": "tt9"}),
+    }
+    for split in splits:
+        characters, movies = files[split]
+        write_characters(characters_path(processed, split), characters)
+        write_groups(movies_path(processed, split), movies)
+    hl.load_vwp_characters.cache_clear()
+    monkeypatch.setattr(
+        hl, "load_ner_backend", lambda name: FakeBackend(pos={"with": "ADP", "grace": "NOUN"})
+    )
+    monkeypatch.setattr(hl, "load_name_lists", lambda a, b: LISTED)
+    monkeypatch.setattr(gv, "load_lexicon", lambda path: dict.fromkeys({*COMMON, "grace"}, 3.0))
+    return load_config(
+        "configs/e0_zeroshot.yaml",
+        [
+            f"data.jsonl_dir={processed}",
+            f"output.dir={tmp_path / 'outputs'}",
+            "eval.metrics=[halluc_ner,halluc_ner_any]",
+        ],
+    ), tmp_path / "gens.jsonl"
+
+
+def test_vwp_character_names_of_the_movie_in_train_and_val_count(
+    tmp_path, story_dict, generated_dict, monkeypatch
+):
+    stories = {
+        "v1": "rick and ilsa walk. neo and zed wait.",
+        "v2": "she moved with grace. dr. no.",
+        "v3": "neo meets trinity.",
+    }
+    cfg, gens = _vwp_setup(tmp_path, story_dict, generated_dict, monkeypatch, stories)
+    out = evaluate(cfg, [gens])
+    with out.open(encoding="utf-8", newline="") as f:
+        rows = {r["id"]: r for r in csv.DictReader(f)}
+    assert rows["v1"]["halluc_ner"] == "2.0"
+    assert rows["v2"]["halluc_ner_any"] == "0.0"
+    assert rows["v3"]["halluc_ner"] == "2.0"
+    assert [(r["id"], r["text"], r["source"]) for r in _spans(cfg)] == [
+        ("v1", "rick", "vwp_character"),
+        ("v1", "ilsa", "vwp_character"),
+        ("v3", "neo", "vwp_character"),
+        ("v3", "trinity", "vwp_character"),
+    ]
+
+
+def test_vwp_needs_the_characters_file(tmp_path, story_dict, generated_dict, monkeypatch):
+    cfg, gens = _vwp_setup(
+        tmp_path, story_dict, generated_dict, monkeypatch, {"v1": "rick."}, splits=("train",)
+    )
+    with pytest.raises(FileNotFoundError, match=r"vwp_val_characters\.tsv"):
+        evaluate(cfg, [gens])
