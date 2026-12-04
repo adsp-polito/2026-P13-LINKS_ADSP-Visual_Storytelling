@@ -130,6 +130,16 @@ def test_a_name_inside_a_date_counts_only_as_the_date():
     assert invented_specifics(text, backend, names, COMMON) == [Span("june 1998", "date")]
 
 
+def test_a_name_inside_a_longer_name_counts_once():
+    text = "john smith met mary jane and john."
+    backend = FakeBackend(ents={text: [("john smith", "PERSON"), ("mary jane", "PERSON")]})
+    names = {**LISTED, "john": "name_list", "mary": "place_list", "jane": "name_list"}
+    assert invented_specifics(text, backend, names, COMMON) == [
+        Span("john smith", "PERSON"),
+        Span("mary jane", "PERSON"),
+    ]
+
+
 def test_a_number_counting_a_plural_noun_is_not_a_date():
     text = "1500 people came in 1998."
     backend = FakeBackend(counts={"1500"})

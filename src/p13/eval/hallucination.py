@@ -152,8 +152,9 @@ def invented_specifics(
 ) -> list[Span]:
     """Distinct invented names, places and specific dates of a story (lower-cased first).
 
-    A name or place that is part of a date ("june" in "june 1998") counts only as the date. A
-    number that counts a plural noun ("1500 people") is not a date.
+    A name or place that is part of a date ("june" in "june 1998") counts only as the date, and
+    one that is part of a longer name or place counts only as the longer one ("john" in
+    "john smith"). A number that counts a plural noun ("1500 people") is not a date.
     """
     text = story.lower()
     parsed = backend.parse(text)
@@ -162,6 +163,7 @@ def invented_specifics(
     spans += find_listed(parsed.tokens, listed, common)
     spans = [s for s in spans if not is_not_a_name(s.text)]
     spans = [s for s in spans if not any(_contains(d, s.text) for d in dates)]
+    spans = _drop_contained(spans)
     spans += [Span(d, DATE_SOURCE) for d in dates]
     seen: set[str] = set()
     distinct = []
@@ -182,8 +184,18 @@ def is_not_a_name(text: str) -> bool:
     return bool(content) and all(w in NOT_NAME_WORDS for w in content)
 
 
-def _contains(date: str, phrase: str) -> bool:
-    return re.search(rf"(?<!\w){re.escape(' '.join(phrase.split()))}(?!\w)", date) is not None
+def _drop_contained(spans: list[Span]) -> list[Span]:
+    """Spans in their order, without those inside a longer span (whole words)."""
+    longest_first = sorted({" ".join(s.text.split()) for s in spans}, key=len, reverse=True)
+    kept: list[str] = []
+    for text in longest_first:
+        if not any(_contains(longer, text) for longer in kept):
+            kept.append(text)
+    return [s for s in spans if " ".join(s.text.split()) in kept]
+
+
+def _contains(longer: str, phrase: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(' '.join(phrase.split()))}(?!\w)", longer) is not None
 
 
 _ner_last: tuple[list[GeneratedStory], ExperimentConfig, dict[Any, float]] | None = None
