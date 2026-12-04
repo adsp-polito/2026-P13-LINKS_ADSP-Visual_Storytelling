@@ -16,15 +16,18 @@ from p13.data.vwp import (
     RawStory,
     anonymiser_placeholder,
     build_records,
+    characters_path,
     image_key,
     image_urls,
     mask_leaked_names,
     pick_validation_movies,
     prepare,
+    read_characters,
     read_csv,
     rewrite_placeholders,
     shots_of,
     story_text,
+    write_characters,
 )
 
 _NO_DROPS = dict.fromkeys(DROP_REASONS, 0)
@@ -301,6 +304,51 @@ def test_read_csv_reads_shots_from_img_id_list(tmp_path):
     assert story.n_listed == 3
 
 
+def test_read_csv_keeps_character_names_in_order_without_empty_cells_or_repeats(tmp_path):
+    row = _row("1", "sc", [1, 2, 3], chars=("Rick", "{}", "Ilsa", "Rick", "Dr."))
+    (story,) = read_csv(_write_csv(tmp_path / "v.csv", [row]))
+    assert story.characters == ("Rick", "Ilsa", "Dr.")  # as in the CSV: case and title kept
+
+
+def test_read_csv_story_without_characters_has_none(tmp_path):
+    (story,) = read_csv(_write_csv(tmp_path / "v.csv", [_row("1", "sc", [1, 2, 3])]))
+    assert story.characters == ()
+
+
+# ---------------------------------------------------------------- characters file
+
+
+def test_characters_file_round_trip_keeps_order_and_empty_stories(tmp_path):
+    path = characters_path(tmp_path, "val")
+    assert path == tmp_path / "vwp_val_characters.tsv"
+    names = {"9": ("Rick", "Ilsa"), "2": (), "5": ("T.J.",)}
+
+    write_characters(path, names)
+
+    assert read_characters(path) == {"9": ["Rick", "Ilsa"], "2": [], "5": ["T.J."]}
+    assert list(read_characters(path)) == ["9", "2", "5"]  # the given order
+
+
+def test_read_characters_empty_column_gives_an_empty_list(tmp_path):
+    # "".split("|") would give [""]; the tab before the empty column must not be stripped.
+    path = tmp_path / "c.tsv"
+    path.write_text("id\tcharacters\n1\t\n2\tRick\n", encoding="utf-8")
+    assert read_characters(path) == {"1": [], "2": ["Rick"]}
+
+
+def test_write_characters_keeps_the_tab_before_an_empty_column(tmp_path):
+    path = tmp_path / "c.tsv"
+    write_characters(path, {"1": (), "2": ("Rick", "Ilsa")})
+    assert path.read_text(encoding="utf-8") == "id\tcharacters\n1\t\n2\tRick|Ilsa\n"
+
+
+def test_read_characters_rejects_a_file_without_the_header(tmp_path):
+    path = tmp_path / "c.tsv"
+    path.write_text("id\tgroup\n1\tA\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="id<TAB>characters"):
+        read_characters(path)
+
+
 def test_shots_of_ignores_the_scene_folder_and_adds_listed_shots():
     a = _story("a", [1, 2])
     # The same shot 2 in another scene folder ("_5"), plus one shot only in img_id_list.
@@ -572,6 +620,34 @@ def test_prepare_train_drops_val_shots_and_keeps_val_movies_out_of_the_lists(tmp
     assert [r.id for r in read_jsonl(out, StoryRecord)] == ["1", "2", "3", "5", "6", "7", "8"]
     dev, train = _train_lists(tmp_path / "splits")
     assert sorted(dev + train) == ["5", "6", "7", "8"]  # no story of val movie tt0000001
+
+
+@pytest.mark.parametrize("split", ["val", "train"])
+def test_prepare_writes_characters_for_every_kept_story(tmp_path, split):
+    # Story "7" repeats story "6" (same shots, same text): dropped, so not in the file.
+    extra = (
+        _row("5", "C", [11, 12, 13], movie="tt0000002", chars=("Rick", "{}", "Ilsa")),
+        _row("6", "D", [14, 15, 16], movie="tt0000002", chars=("Dr.", "Neo")),
+        _row("7", "D", [14, 15, 16], movie="tt0000002", chars=("Ghost",)),
+    )
+    _write_split(tmp_path, split, extra=extra)
+    if split == "train":
+        _write_val_csv(tmp_path, [50, 51, 52])
+
+    out = prepare(_cfg(tmp_path), split)
+
+    ids = [r.id for r in read_jsonl(out, StoryRecord)]
+    assert ids == ["0", "1", "2", "3", "5", "6"]
+    characters = read_characters(characters_path(tmp_path / "processed", split))
+    assert list(characters) == ids  # same ids, same order as the JSONL
+    assert characters == {
+        "0": [],
+        "1": [],
+        "2": [],
+        "3": [],
+        "5": ["Rick", "Ilsa"],
+        "6": ["Dr.", "Neo"],
+    }
 
 
 def test_prepare_train_refuses_an_old_dev_list_with_a_val_movie(tmp_path):

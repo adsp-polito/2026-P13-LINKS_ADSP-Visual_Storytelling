@@ -69,7 +69,11 @@ the E0 configs). `p13-prepare` writes each list once (seed 42) and never overwri
 `p13-prepare` also writes `data/processed/<dataset>_<split>_groups.tsv` (`id`, `group`; the
 VWP scene or the VIST album) for the cluster bootstrap in eval. It is gitignored and shared with the JSONL.
 For VWP it also writes `vwp_<split>_movies.tsv` (same format; the group is the movie, CSV
-`imdb_id`).
+`imdb_id`) and `vwp_<split>_characters.tsv` (`id`, `characters`: the story's CSV
+`char0`–`char4` names joined by `|`, as written, repeats removed; empty if the story has
+none), for the hallucination check in eval. Same ids and order as the JSONL; find and read it
+with `characters_path()` and `read_characters()` in `p13.data.vwp`. A few entries are titles,
+not names (e.g. `Dr.`).
 
 ## Licensing / GDPR
 
