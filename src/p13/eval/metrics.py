@@ -167,32 +167,53 @@ def derive_dhm(
 
 def halluc_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
     """1 if ``halluc_ner`` or the object check finds at least one hallucination, else 0.
-    Its mean over a group is the **hallucination rate** used in the decision rule."""
-    raise _todo("halluc_any")
+
+    An extra column, **not** in the decision rule: the object threshold misses about 1 in 10
+    real objects by design, so a story with more objects gets 1 more often even when nothing is
+    invented. The decision rule uses ``halluc_ner_any`` and the pooled ``halluc_obj_share``.
+    """
+    from p13.eval import hallucination as hl
+
+    return hl.any_scores(gens, refs, cfg)
+
+
+def halluc_ner_any(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
+    """1 if ``halluc_ner`` finds at least one invented name, place or date, else 0. Its mean
+    over a group is the name / place / date hallucination rate used in the decision rule."""
+    from p13.eval import hallucination as hl
+
+    return hl.ner_any_scores(gens, cfg)
 
 
 def halluc_ner(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Count of invented names / places / specific dates per story (spaCy NER: PERSON;
-    GPE / LOC / FAC; DATE only for specific dates such as years or calendar dates, not vague
-    phrases like "the weekend")."""
-    raise _todo("halluc_ner")
+    """Number of distinct invented names / places / specific dates per story: spaCy NER
+    (PERSON, GPE / LOC / FAC), name lists and date patterns, all on the lower-cased story.
+    Details in :mod:`p13.eval.hallucination`."""
+    from p13.eval import hallucination as hl
+
+    return hl.ner_scores(gens, cfg)
 
 
 def halluc_obj_share(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Share of mentioned objects (spaCy nouns) that an open-vocabulary detector
-    (OWLv2 / Grounding DINO) doesn't find in any image of the sequence (CHAIR-style).
+    """Share of mentioned objects (concrete spaCy nouns) that the open-vocabulary detector
+    OWLv2 doesn't find in any image of the sequence (CHAIR-style).
 
     **Empty** (no key / NaN), not 0, when a story mentions no objects: 0 would reward saying
     nothing. The report pools it per group as in CHAIR: all hallucinated objects / all
-    mentioned objects, i.e. sum(share × ``n_objects``) / sum(``n_objects``).
+    mentioned objects, i.e. sum(share × ``n_objects``) / sum(``n_objects``). Details in
+    :mod:`p13.eval.objects`.
     """
-    raise _todo("halluc_obj_share")
+    from p13.eval import objects
+
+    return objects.detection(gens, refs, cfg).share
 
 
 def n_objects(gens: list[GeneratedStory], refs: Refs, cfg: ExperimentConfig) -> Scores:
-    """Number of objects (spaCy nouns) the story mentions: the denominator of
+    """Number of objects (concrete spaCy nouns) the story mentions: the denominator of
     ``halluc_obj_share``. A count the report needs for pooling, not a score."""
-    raise _todo("n_objects")
+    from p13.eval import objects
+
+    return objects.n_objects_scores(gens, cfg)
 
 
 # ---------------------------------------------------------------- supporting
@@ -568,6 +589,7 @@ METRICS: dict[str, Callable[[list[GeneratedStory], Refs, ExperimentConfig], Scor
     "rovist_nr": rovist_nr,
     "halluc_any": halluc_any,
     "halluc_ner": halluc_ner,
+    "halluc_ner_any": halluc_ner_any,
     "halluc_obj_share": halluc_obj_share,
     "n_objects": n_objects,
     "clipscore": clipscore,
@@ -585,7 +607,12 @@ CORPUS_METRICS: dict[str, Callable[[list[GeneratedStory]], float]] = {
     "distinct_2": distinct_2,
 }
 
-RUN_SIDE_FILES: tuple[str, ...] = ("groovist_phrases.jsonl", "groovist_settings.json")
+RUN_SIDE_FILES: tuple[str, ...] = (
+    "groovist_phrases.jsonl",
+    "groovist_settings.json",
+    "halluc_ner_spans.jsonl",
+    "halluc_objects.jsonl",
+)
 
 HUMAN_MODEL = "human"
 HUMAN_PROMPT_ID = "reference"

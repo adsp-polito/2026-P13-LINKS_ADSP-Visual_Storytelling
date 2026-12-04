@@ -485,8 +485,8 @@ def test_mismatch_partner_shares_no_image(story_dict):
         _ref(story_dict, "r3", "x", ["p6", "p7", "p8"]),
     ]
     sources = [gv.distractor_sources(r) for r in refs]
-    assert [gv._partner(refs, sources, i).id for i in range(3)] == ["r3", "r3", "r1"]
-    assert gv._partner(refs[:2], sources[:2], 0) is None
+    assert [gv.partner(refs, sources, i).id for i in range(3)] == ["r3", "r3", "r1"]
+    assert gv.partner(refs[:2], sources[:2], 0) is None
 
 
 def _vwp(story_dict, sid, movie_scenes):
@@ -505,7 +505,7 @@ def test_vwp_partner_comes_from_another_movie(story_dict):
     ]
     sources = [gv.distractor_sources(r) for r in refs]
     assert sources[0] == {"tt01"}
-    assert [gv._partner(refs, sources, i).id for i in range(3)] == ["v3", "v3", "v1"]
+    assert [gv.partner(refs, sources, i).id for i in range(3)] == ["v3", "v3", "v1"]
 
 
 def test_vwp_image_without_movie_id_is_an_error(story_dict):

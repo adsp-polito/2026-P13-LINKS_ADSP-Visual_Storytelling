@@ -131,6 +131,18 @@ class GroovistThreshold:
 
 
 @dataclass
+class ObjectThreshold:
+    threshold: float
+    region_model: str
+    max_image_side: int
+    spacy_model: str
+    dtype: str
+    min_concreteness: float
+    query_template: str
+    device: str
+
+
+@dataclass
 class EvalSection:
     metrics: list[str] = field(
         default_factory=lambda: [
@@ -144,10 +156,11 @@ class EvalSection:
             "dhm_c",
             "dhm_nr",
             "dhm",
-            "halluc_any",
-            "halluc_ner",
+            "halluc_ner_any",
             "halluc_obj_share",
             "n_objects",
+            "halluc_ner",
+            "halluc_any",
             # supporting
             "clipscore",
             "distinct_2",
@@ -178,6 +191,29 @@ class EvalSection:
     regions_per_image: int = 10
     dtype: Literal["float32", "float16", "bfloat16"] = "float32"
     concreteness_file: str = "data/raw/concreteness/brysbaert2014.tsv"
+    first_names_file: str = "data/raw/names/first_names.txt"
+    places_file: str = "data/raw/names/places.txt"
+    obj_min_concreteness: float = 4.0
+    obj_query_template: str = "{}"
+    obj_calibration_recall: float = 0.9
+    obj_threshold: dict[str, ObjectThreshold] = field(default_factory=dict)
+    obj_skip_ids: dict[str, list[str]] = field(
+        default_factory=lambda: {
+            "vist": [
+                "41025",
+                "41178",
+                "45828",
+                "46114",
+                "46756",
+                "49065",
+                "49240",
+                "49667",
+                "49762",
+                "49982",
+                "50292",
+            ]
+        }
+    )
     groovist_threshold: dict[str, GroovistThreshold] = field(default_factory=dict)
     calibration_subset: dict[str, str] = field(
         default_factory=lambda: {
@@ -368,7 +404,13 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("data.max_image_side must be > 0")
     if cfg.train.per_device_batch_size < 1 or cfg.train.grad_accum < 1:
         raise ConfigError("train.per_device_batch_size and train.grad_accum must be >= 1")
-    for key in ("groovist_threshold", "calibration_subset", "final_split"):
+    for key in (
+        "groovist_threshold",
+        "obj_threshold",
+        "obj_skip_ids",
+        "calibration_subset",
+        "final_split",
+    ):
         bad = [d for d in getattr(cfg.eval, key) if d not in DATASETS]
         if bad:
             raise ConfigError(f"eval.{key}: unknown dataset(s) {bad}; expected {list(DATASETS)}")
@@ -377,6 +419,10 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError(f"eval.final_split: unknown split(s) {bad}; expected {list(SPLITS)}")
     if cfg.eval.regions_per_image < 0:
         raise ConfigError("eval.regions_per_image must be >= 0")
+    if not 0 < cfg.eval.obj_calibration_recall <= 1:
+        raise ConfigError("eval.obj_calibration_recall must be in (0, 1]")
+    if cfg.eval.obj_query_template.count("{}") != 1:
+        raise ConfigError("eval.obj_query_template must contain {} once, for the noun")
     if cfg.eval.rovist_c_batch_size < 1:
         raise ConfigError("eval.rovist_c_batch_size must be >= 1")
     if cfg.hub.push_adapter and not cfg.hub.repo_id:

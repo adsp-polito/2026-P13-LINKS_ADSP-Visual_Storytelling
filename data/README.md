@@ -22,6 +22,11 @@ concreteness ratings (official supplementary .xlsx, converted) to
 `data/raw/concreteness/brysbaert2014.tsv` for GROOViST. `python data/download_rovist_c.py` writes
 the RoViST authors' ALBERT sentence-order model (their checkpoint, checksum-verified and converted
 to weights only) to `data/raw/rovist_c/sop_albert_large.safetensors` for RoViST-C.
+`python data/download_names.py` writes the name lists for `halluc_ner` to `data/raw/names/`:
+`first_names.txt` (1990 US Census first names, public domain, checksum-verified) and
+`places.txt` (GeoNames, CC BY 4.0: continents, countries, first-level regions and cities of at
+least 100,000 people). GeoNames changes daily, so the download date and file hashes go to
+`data/raw/names/sources.json`.
 
 DII = descriptions of images in isolation · DIS = descriptions of images in sequence ·
 SIS = stories of images in sequence (our training target).
