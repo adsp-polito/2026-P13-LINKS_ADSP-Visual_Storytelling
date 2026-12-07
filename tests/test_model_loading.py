@@ -1,9 +1,10 @@
 """Tests for the load plan (pure logic, no torch, no model download)."""
 
 import logging
+from types import SimpleNamespace
 
 from p13.common.config import parse_config_dict
-from p13.infer.model_loading import plan_load
+from p13.infer.model_loading import _has_native_bf16, plan_load
 
 
 def _cfg(**model):
@@ -50,3 +51,25 @@ def test_adapter_argument_overrides_config():
     assert plan_load(cfg, cuda=True).adapter == "outputs/E1/adapter"
     assert plan_load(cfg, "hub/other", cuda=True).adapter == "hub/other"
     assert plan_load(_cfg(), cuda=True).adapter is None
+
+
+def test_has_native_bf16_excludes_software_emulation_on_t4():
+    seen: list[bool] = []
+
+    def fake_t4(*, including_emulation: bool = True) -> bool:
+        seen.append(including_emulation)
+        return including_emulation  # T4: True emulated, False native
+
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_bf16_supported=fake_t4))
+    assert _has_native_bf16(fake_torch) is False
+    assert seen == [False]
+
+
+def test_has_native_bf16_true_on_l4_and_falls_back_on_old_torch():
+    l4_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_bf16_supported=lambda *, including_emulation=True: True)
+    )
+    assert _has_native_bf16(l4_torch) is True
+
+    old_torch = SimpleNamespace(cuda=SimpleNamespace(is_bf16_supported=lambda: True))
+    assert _has_native_bf16(old_torch) is True
