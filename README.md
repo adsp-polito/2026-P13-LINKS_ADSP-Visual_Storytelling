@@ -8,14 +8,15 @@ the images – no invented names, dates, places or objects.
 
 **Approach.** Take Qwen3-VL-Instruct (2B / 4B / 8B), keep it **frozen**, and adapt it with
 parameter-efficient fine-tuning (LoRA / QLoRA) on human stories (SIS). Compare adapter OFF
-(zero-shot) vs adapter ON (fine-tuned) on the validation splits of VIST, VWP and AESOP.
+(zero-shot) vs adapter ON (fine-tuned) on fixed held-out sets of VIST, VWP and AESOP (id lists in
+`data/splits/`, see `data/README.md`). AESOP is an unseen domain: test only, never trained on.
 
 | Step | What | Where |
 |---|---|---|
 | 1 | Data exploration, unified JSONL | `src/p13/data/`, `notebooks/` |
 | 2 | Zero-shot evaluation (E0) | `src/p13/infer/`, `configs/e0_*.yaml` |
 | 3 | LoRA / QLoRA fine-tuning (E1–E7) | `src/p13/train/`, `configs/e1_*.yaml` … |
-| 4 | Evaluation on validation splits | `src/p13/eval/` |
+| 4 | Evaluation on the held-out sets | `src/p13/eval/` |
 
 > **Status:** this repository is a **template**. Shared plumbing (schema, JSONL I/O, config,
 > seeding, CLI) is implemented and tested; the project work itself is stubbed with
