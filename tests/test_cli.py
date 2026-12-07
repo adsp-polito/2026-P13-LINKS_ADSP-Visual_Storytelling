@@ -40,6 +40,46 @@ def test_stubs_exit_cleanly(main, extra):
     assert main(["--config", "configs/e0_zeroshot.yaml", *extra]) == 2
 
 
+def test_prepare_skips_unsupported_dataset_splits(monkeypatch, capsys):
+    from p13.data import aesop, vist, vwp
+
+    calls: list[tuple[str, str]] = []
+    for name, mod in (("vist", vist), ("vwp", vwp), ("aesop", aesop)):
+        monkeypatch.setattr(
+            mod, "prepare", lambda cfg, s, ds=name: calls.append((ds, s)) or f"{ds}_{s}.jsonl"
+        )
+
+    # Default config split is val -> AESOP logs and skips cleanly without crashing.
+    rc = cli.prepare_main(
+        ["--config", "configs/e0_zeroshot.yaml", "--set", "data.datasets=[aesop]"]
+    )
+    assert rc == 0
+    assert calls == []
+    assert "aesop has no val split, skipping" in capsys.readouterr().err
+
+    # --split all runs only each dataset's supported splits.
+    rc = cli.prepare_main(
+        [
+            "--config",
+            "configs/e0_zeroshot.yaml",
+            "--split",
+            "all",
+            "--set",
+            "data.datasets=[vist,vwp,aesop]",
+        ]
+    )
+    assert rc == 0
+    assert calls == [
+        ("vist", "train"),
+        ("vist", "val"),
+        ("vist", "test"),
+        ("vwp", "train"),
+        ("vwp", "val"),
+        ("aesop", "train"),
+        ("aesop", "test"),
+    ]
+
+
 def _eval_args(tmp_path, story_path, metric_names):
     return [
         "--config",
