@@ -21,6 +21,7 @@ from p13.infer.generate import (
     generate,
     is_truncated,
     load_split_records,
+    stories_path,
 )
 
 _EOS_ID = 999
@@ -239,7 +240,10 @@ def test_generate_writes_validated_stories_for_all_prompts(tmp_path, caplog):
 
     assert load_calls == 1
     assert "truncated" not in caplog.text
-    assert len(written) == 2
+    assert [p.name for p in written] == [
+        "stories_vist_val_dev2_P0.jsonl",
+        "stories_vist_val_dev2_P1.jsonl",
+    ]
     p0_rows = read_jsonl(written[0], GeneratedStory)
     p1_rows = read_jsonl(written[1], GeneratedStory)
     assert [r.id for r in p0_rows] == ["s3", "s1"]
@@ -266,7 +270,7 @@ def test_generate_warns_when_story_hits_max_new_tokens_without_eos(tmp_path, cap
 
 def test_generate_resumes_and_skips_completed_files_without_loading_model(tmp_path):
     cfg = _write_fixture_split(tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"])
-    p0_path = cfg.run_dir / "stories_vist_val_P0.jsonl"
+    p0_path = stories_path(cfg.run_dir, "vist", "val", "dev2", "P0")
     pre_existing = GeneratedStory(
         id="s1",
         dataset="vist",
@@ -298,7 +302,7 @@ def test_generate_resume_rejects_changed_settings(tmp_path):
     cfg_old = _write_fixture_split(
         tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"], max_new_tokens=32
     )
-    p0_path = cfg_old.run_dir / "stories_vist_val_P0.jsonl"
+    p0_path = stories_path(cfg_old.run_dir, "vist", "val", "dev2", "P0")
     write_jsonl(
         p0_path,
         [
@@ -321,3 +325,41 @@ def test_generate_resume_rejects_changed_settings(tmp_path):
     )
     with pytest.raises(RuntimeError, match="cannot resume"):
         generate(cfg_new, loader=lambda _c: (_FakeModel(), _FakeProcessor()))
+
+
+def test_generate_keeps_different_subsets_in_separate_files(tmp_path):
+    cfg_dev = _write_fixture_split(tmp_path, story_ids=["s1", "s2", "s3"], dev_ids=["s3", "s1"])
+    cfg_dev.prompt.ids = ["P0"]
+    (dev_file,) = generate(cfg_dev, loader=lambda _c: (_FakeModel(), _FakeProcessor()))
+
+    cfg_full = _write_fixture_split(tmp_path, story_ids=["s1", "s2", "s3"], dev_ids=None)
+    cfg_full.prompt.ids = ["P0"]
+    assert cfg_full.run_dir == cfg_dev.run_dir
+    (full_file,) = generate(cfg_full, loader=lambda _c: (_FakeModel(), _FakeProcessor()))
+
+    assert dev_file.name == "stories_vist_val_dev2_P0.jsonl"
+    assert full_file.name == "stories_vist_val_full_P0.jsonl"
+    assert [r.id for r in read_jsonl(dev_file, GeneratedStory)] == ["s3", "s1"]
+    assert [r.id for r in read_jsonl(full_file, GeneratedStory)] == ["s1", "s2", "s3"]
+
+
+def test_generate_resume_rejects_unexpected_story_ids_outside_subset(tmp_path):
+    cfg = _write_fixture_split(tmp_path, story_ids=["s1", "s2", "s3"], dev_ids=["s3", "s1"])
+    p0_path = stories_path(cfg.run_dir, "vist", "val", "dev2", "P0")
+    write_jsonl(
+        p0_path,
+        [
+            GeneratedStory(
+                id="s2",
+                dataset="vist",
+                split="val",
+                model=cfg.model.name,
+                adapter=None,
+                prompt_id="P0",
+                story="Stray story outside dev2 .",
+                gen_config=gen_config_dict(cfg),
+            )
+        ],
+    )
+    with pytest.raises(RuntimeError, match="outside requested subset"):
+        generate(cfg, loader=lambda _c: (_FakeModel(), _FakeProcessor()))
