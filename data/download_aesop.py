@@ -4,6 +4,7 @@ Run from the repo root with the venv active::
 
     python data/download_aesop.py
     python data/download_aesop.py --raw-dir ~/codes/data/adsp/aesop
+    python data/download_aesop.py --delete-archives
     python data/download_aesop.py --skip-images
 
 Downloads the official Adobe Research v1.0 release archives (`data.tar.gz` and
@@ -140,14 +141,19 @@ def fetch(url: str, dst: Path, retries: int = 3, timeout: int = 120) -> str:
                             next_log += LOG_EVERY_BYTES
             if expected_len is not None and written != expected_len:
                 raise http.client.IncompleteRead(b"", expected_len - written)
+            hex_digest = digest.hexdigest()
+            check_sha256(dst.name, hex_digest)
             os.replace(tmp, dst)
-            return digest.hexdigest()
+            return hex_digest
         except NETWORK_ERRORS as err:
             if attempt == retries:
                 tmp.unlink(missing_ok=True)
                 raise
             print(f"  retry {attempt}/{retries - 1} for {dst.name} after {err!r}", file=sys.stderr)
             time.sleep(2 * attempt)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     raise AssertionError("unreachable")
 
 
@@ -157,12 +163,15 @@ def ensure_archive(name: str, archive_dir: Path) -> tuple[Path, str]:
     if dst.is_file() and dst.stat().st_size > 0:
         print(f"reusing existing {dst} ({dst.stat().st_size / 1e6:.1f} MB), computing SHA-256 ...")
         digest = sha256_file(dst)
-        check_sha256(name, digest)
+        try:
+            check_sha256(name, digest)
+        except ValueError as err:
+            dst.unlink(missing_ok=True)
+            raise ValueError(f"{err} (deleted corrupted {dst}; re-run to download again)") from err
         return dst, digest
     url = RELEASE_URL.format(name=name)
     print(f"downloading {url} -> {dst} ...")
     digest = fetch(url, dst)
-    check_sha256(name, digest)
     print(f"saved {dst.name} ({dst.stat().st_size / 1e6:.1f} MB, sha256={digest[:12]}...)")
     return dst, digest
 
@@ -217,6 +226,19 @@ def write_sources(raw_dir: Path, info: dict[str, object]) -> None:
     tmp.replace(out)
 
 
+def delete_archives(archive_dir: Path) -> int:
+    """Remove downloaded `.tar.gz` bundles in `archive_dir` and return bytes freed."""
+    freed = 0
+    for name in (DATA_ARCHIVE, PREVIEWS_ARCHIVE):
+        path = archive_dir / name
+        if path.is_file():
+            freed += path.stat().st_size
+            path.unlink()
+    if archive_dir.is_dir() and not any(archive_dir.iterdir()):
+        archive_dir.rmdir()
+    return freed
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
@@ -224,6 +246,11 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-images",
         action="store_true",
         help="download and extract only data.tar.gz JSON files (skip 1.7 GB previews.tar.gz)",
+    )
+    p.add_argument(
+        "--delete-archives",
+        action="store_true",
+        help="delete archives/*.tar.gz after extraction to free 2.1 GB of disk space",
     )
     args = p.parse_args(argv)
 
@@ -265,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         }
 
     write_sources(raw_dir, sources)
+    if args.delete_archives:
+        freed = delete_archives(archive_dir)
+        print(f"deleted archives in {archive_dir} (freed {freed / 1e6:.1f} MB)")
     print(f"done in {time.monotonic() - start:.0f} s -> {raw_dir}")
     return 0
 

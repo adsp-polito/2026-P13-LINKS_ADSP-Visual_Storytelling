@@ -136,3 +136,59 @@ def test_check_sha256_accepts_expected_and_rejects_mismatch():
     dl.check_sha256(dl.PREVIEWS_ARCHIVE, dl.EXPECTED_SHA256[dl.PREVIEWS_ARCHIVE])
     with pytest.raises(ValueError, match="SHA-256"):
         dl.check_sha256(dl.DATA_ARCHIVE, "0" * 64)
+
+
+def test_corrupt_existing_archive_is_deleted_on_hash_failure(tmp_path):
+    dl = _module()
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir(parents=True)
+    bad = archive_dir / dl.DATA_ARCHIVE
+    bad.write_bytes(b"corrupted-archive-bytes")
+
+    with pytest.raises(ValueError, match="deleted corrupted"):
+        dl.ensure_archive(dl.DATA_ARCHIVE, archive_dir)
+    assert not bad.exists()
+
+
+def test_corrupt_fresh_download_never_leaves_archive_or_part_file(tmp_path, monkeypatch):
+    dl = _module()
+
+    class FakeResponse:
+        def __init__(self):
+            self.headers = {"Content-Length": "7"}
+            self._buf = io.BytesIO(b"bad-tar")
+
+        def read(self, n):
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(dl.urllib.request, "urlopen", lambda url, timeout=120: FakeResponse())
+    dst = tmp_path / "archives" / dl.DATA_ARCHIVE
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        dl.fetch("https://example.com/data.tar.gz", dst)
+    assert not dst.exists()
+    assert not dst.with_name(dst.name + ".part").exists()
+
+
+def test_delete_archives_flag_removes_tarballs_after_extraction(tmp_path, monkeypatch):
+    dl = _module()
+    monkeypatch.setattr(dl, "EXPECTED_SHA256", {})
+    raw_dir = tmp_path / "aesop"
+    archives = raw_dir / "archives"
+    _write_tar_gz(
+        archives / "data.tar.gz",
+        {
+            "./data/train.json": b'[{"storyid": "1"}]',
+            "./data/test.json": b'[{"storyid": "2"}]',
+        },
+    )
+    assert dl.main(["--raw-dir", str(raw_dir), "--skip-images", "--delete-archives"]) == 0
+    assert (raw_dir / "train.json").is_file()
+    assert not (archives / "data.tar.gz").exists()
+    assert not archives.exists()
