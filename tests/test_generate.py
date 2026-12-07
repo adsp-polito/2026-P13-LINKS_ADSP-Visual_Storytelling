@@ -23,6 +23,7 @@ from p13.infer.generate import (
     load_split_records,
     stories_path,
 )
+from p13.infer.model_loading import plan_load, resolve_load_plan
 
 _EOS_ID = 999
 _PAD_ID = 0
@@ -205,7 +206,17 @@ def test_build_gen_kwargs_respects_do_sample(tmp_path):
     assert kw_sample["do_sample"] is True
     assert kw_sample["temperature"] == 0.6
     assert "top_p" in kw_sample
-    assert gen_config_dict(cfg_greedy)["seed"] == 42
+
+    l4_plan = plan_load(cfg_greedy, cuda=True, bf16_supported=True)
+    cfg_meta = gen_config_dict(cfg_greedy, l4_plan)
+    assert cfg_meta["seed"] == 42
+    assert cfg_meta["dtype"] == "bfloat16"
+    assert cfg_meta["load_in_4bit"] is False
+
+    t4_plan = plan_load(cfg_greedy, cuda=True, bf16_supported=False)
+    t4_meta = gen_config_dict(cfg_greedy, t4_plan)
+    assert t4_meta["dtype"] == "float16"
+    assert t4_meta["load_in_4bit"] is False
 
 
 def test_is_truncated_handles_eos_and_padding():
@@ -253,6 +264,8 @@ def test_generate_writes_validated_stories_for_all_prompts(tmp_path, caplog):
     assert p0_rows[0].story == "Generated story #101 ."
     assert "<think>" not in p0_rows[0].story
     assert p0_rows[0].gen_config["seed"] == 42
+    assert p0_rows[0].gen_config["dtype"] == resolve_load_plan(cfg).dtype
+    assert p0_rows[0].gen_config["load_in_4bit"] is False
 
 
 def test_generate_warns_when_story_hits_max_new_tokens_without_eos(tmp_path, caplog):
@@ -271,6 +284,7 @@ def test_generate_warns_when_story_hits_max_new_tokens_without_eos(tmp_path, cap
 def test_generate_resumes_and_skips_completed_files_without_loading_model(tmp_path):
     cfg = _write_fixture_split(tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"])
     p0_path = stories_path(cfg.run_dir, "vist", "val", "dev2", "P0")
+    resolved_plan = resolve_load_plan(cfg)
     pre_existing = GeneratedStory(
         id="s1",
         dataset="vist",
@@ -279,7 +293,7 @@ def test_generate_resumes_and_skips_completed_files_without_loading_model(tmp_pa
         adapter=None,
         prompt_id="P0",
         story="Already saved story .",
-        gen_config=gen_config_dict(cfg),
+        gen_config=gen_config_dict(cfg, resolved_plan),
     )
     write_jsonl(p0_path, [pre_existing])
 
@@ -314,7 +328,7 @@ def test_generate_resume_rejects_changed_settings(tmp_path):
                 adapter=None,
                 prompt_id="P0",
                 story="Old 32-token story .",
-                gen_config=gen_config_dict(cfg_old),
+                gen_config=gen_config_dict(cfg_old, resolve_load_plan(cfg_old)),
             )
         ],
     )
@@ -357,9 +371,61 @@ def test_generate_resume_rejects_unexpected_story_ids_outside_subset(tmp_path):
                 adapter=None,
                 prompt_id="P0",
                 story="Stray story outside dev2 .",
-                gen_config=gen_config_dict(cfg),
+                gen_config=gen_config_dict(cfg, resolve_load_plan(cfg)),
             )
         ],
     )
     with pytest.raises(RuntimeError, match="outside requested subset"):
         generate(cfg, loader=lambda _c: (_FakeModel(), _FakeProcessor()))
+
+
+def test_generate_records_plan_dtype_and_rejects_t4_l4_resume_mismatch(tmp_path):
+    cfg = _write_fixture_split(tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"])
+    t4_plan = plan_load(cfg, cuda=True, bf16_supported=False)
+    l4_plan = plan_load(cfg, cuda=True, bf16_supported=True)
+
+    written = generate(cfg, loader=lambda _c: (_FakeModel(), _FakeProcessor()), plan=t4_plan)
+    p0_rows = read_jsonl(written[0], GeneratedStory)
+    assert p0_rows[0].gen_config["dtype"] == "float16"
+    assert p0_rows[0].gen_config["load_in_4bit"] is False
+
+    # Keep only s1 so resume actually inspects existing settings before loading weights on L4.
+    write_jsonl(written[0], p0_rows[:1])
+
+    def fail_if_called(_c):
+        raise AssertionError("loader should not be called on dtype mismatch")
+
+    with pytest.raises(RuntimeError, match="cannot resume"):
+        generate(cfg, loader=fail_if_called, plan=l4_plan)
+
+
+def test_generate_resume_rejects_4bit_mismatch_before_loading_model(tmp_path):
+    cfg_4bit = _write_fixture_split(tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"])
+    cfg_4bit.model.load_in_4bit = True
+    plan_4bit = plan_load(cfg_4bit, cuda=True)
+
+    p0_path = stories_path(cfg_4bit.run_dir, "vist", "val", "dev2", "P0")
+    write_jsonl(
+        p0_path,
+        [
+            GeneratedStory(
+                id="s1",
+                dataset="vist",
+                split="val",
+                model=cfg_4bit.model.name,
+                adapter=None,
+                prompt_id="P0",
+                story="4bit story .",
+                gen_config=gen_config_dict(cfg_4bit, plan_4bit),
+            )
+        ],
+    )
+
+    cfg_fp = _write_fixture_split(tmp_path, story_ids=["s1", "s2"], dev_ids=["s1", "s2"])
+    plan_fp = plan_load(cfg_fp, cuda=True)
+
+    def fail_if_called(_c):
+        raise AssertionError("loader should not be called on load_in_4bit mismatch")
+
+    with pytest.raises(RuntimeError, match="cannot resume"):
+        generate(cfg_fp, loader=fail_if_called, plan=plan_fp)
