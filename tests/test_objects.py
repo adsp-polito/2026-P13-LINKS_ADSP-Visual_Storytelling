@@ -362,7 +362,17 @@ def test_config_rejects_bad_object_settings(override, message):
         load_config("configs/e0_zeroshot.yaml", [override])
 
 
-def test_groovist_and_the_object_check_share_one_owlv2(monkeypatch):
+@pytest.fixture
+def clean_model_caches():
+    caches = (gv.load_owl, gv._load_backend, objects._load_detector)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
+
+
+def test_groovist_and_the_object_check_share_one_owlv2(monkeypatch, clean_model_caches):
     import sys
     import types
 
@@ -395,10 +405,9 @@ def test_groovist_and_the_object_check_share_one_owlv2(monkeypatch):
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(float32="f32"))
     monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=lambda name: None))
-    gv.load_owl.cache_clear()
-    detector = objects._OwlDetector("owl", 448, "cpu", "float32")
-    backend = gv._ModelBackend("nlp", "clip", "owl", 10, 448, "cpu", "float32")
-    gv.load_owl.cache_clear()
-    assert loads == [("owl", "f32")]
+    cfg = load_config("configs/e0_zeroshot.yaml", ["eval.device=cpu", "eval.dtype=float32"])
+    detector = objects.load_detector(cfg)
+    backend = gv.load_backend(cfg)
+    assert loads == [(cfg.eval.region_model, "f32")]
     assert detector._owl is backend._owl
     assert detector._proc is backend._owl_proc
