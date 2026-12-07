@@ -125,6 +125,7 @@ def _sample_stories(split: str | None = None) -> list[dict]:
     ("raw", "expected"),
     [
         ("Let´s go, I´m ready\u200b…", "Let's go, I'm ready..."),
+        ("Let`s go, Don`t worry", "Let's go, Don't worry"),
         ("“Hello,” said ‘Mike’ .", "\"Hello,\" said 'Mike'."),
         ("inside his house.He met Mr.Jeff", "inside his house. He met Mr. Jeff"),
         ("grocery's.He saw Earth,but oh!you?How", "grocery's. He saw Earth, but oh! you? How"),
@@ -155,11 +156,15 @@ def test_normalize_panel_fixes_typography_and_spacing_while_keeping_abbreviation
         ),
         (
             ['She shouted "Run!"', "Everyone ran", "- They hid."],
-            'She shouted "Run!" Everyone ran - They hid.',
+            'She shouted "Run!" Everyone ran. - They hid.',
+        ),
+        (
+            ["He got out of bed", "- i need to think", "and left."],
+            "He got out of bed. - i need to think and left.",
         ),
     ],
 )
-def test_join_panels_inserts_period_only_before_capital_sentence_starts(panels, expected):
+def test_join_panels_inserts_period_before_capital_or_dash_dialogue(panels, expected):
     assert join_panels(panels) == expected
 
 

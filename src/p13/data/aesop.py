@@ -49,6 +49,7 @@ DROP_REASONS = ("bad_length", "empty_story", "empty_panel", "missing_image", "br
 
 _QUOTE_TRANSLATION = str.maketrans(
     {
+        "`": "'",
         "´": "'",
         "‘": "'",
         "’": "'",
@@ -62,7 +63,7 @@ _SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<=\S) +([.,!?;:])")
 _SPACE_AFTER_DOT_RE = re.compile(r"(?<=[A-Za-z'][a-z])\.(?=[A-Za-z](?!\.))")
 _SPACE_AFTER_PUNCT_RE = re.compile(r"(?<=[A-Za-z])([,!?])(?=[A-Za-z])")
 _PANEL_END_PUNCT_RE = re.compile(r"""[.!?,;:"')\]-]$""")
-_NEXT_UPPER_RE = re.compile(r"""^["'(\[]*[A-Z]""")
+_NEXT_SENTENCE_RE = re.compile(r"""^(?:["'(\[]*[A-Z]|-\s)""")
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,7 @@ def normalize_panel(text: object) -> str:
 
 
 def join_panels(panels: list[str]) -> str:
-    """Join panel texts; insert `.` when a panel lacks end punctuation and the next starts upper."""
+    """Join panel texts; add `.` if end punctuation is missing before a capital or `- `."""
     if not panels:
         return ""
     parts = [panels[0]]
@@ -94,7 +95,7 @@ def join_panels(panels: list[str]) -> str:
             bool(prev)
             and bool(curr)
             and not _PANEL_END_PUNCT_RE.search(prev)
-            and bool(_NEXT_UPPER_RE.match(curr))
+            and bool(_NEXT_SENTENCE_RE.match(curr))
         )
         parts.append((". " if needs_dot else " ") + curr)
     return "".join(parts)

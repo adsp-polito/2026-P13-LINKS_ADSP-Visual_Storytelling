@@ -98,12 +98,12 @@ For VWP it also writes `vwp_<split>_movies.tsv` (same format; the group is the m
   grammar, and doll names untouched (so `model="human"` naturally shows high `halluc_ner` on
   AESOP, noted in the report), set `dis` and `dii` to `[]` (AESOP has no image captions), and
   apply only 3 surface fixes before joining the 3 panels into `story`:
-  1. Turn `´`, `‘`, `’` into `'`, `“`, `”` into `"`, `…` into `...`, and remove `\u200b`.
+  1. Turn `` ` ``, `´`, `‘`, `’` into `'`, `“`, `”` into `"`, `…` into `...`, and remove `\u200b`.
   2. Remove spaces before `.,!?;:` and add a missing space after sentence `.` and `,!?` when
      followed by a letter (`house.He` -> `house. He`), keeping abbreviations (`a.m.`,
      `Ph.D.`, `T.V.`), decimals, and `COVID-19` intact.
   3. Insert `.` between two panels when the first has no ending punctuation and the next
-     starts with a capital letter (avoids run-on merges for `RoViST-C`).
+     starts with a capital letter or dialogue dash (`- `) (avoids run-on merges for `RoViST-C`).
 - Splits and groups: AESOP has only `train` and `test` (no `val` split; `p13-prepare` skips
   `val` cleanly). We hold out AESOP as an unseen visual domain test set:
   - calibration only = `aesop_train_dev200`: 200 stories sampled from `train.json` (seed 42);
