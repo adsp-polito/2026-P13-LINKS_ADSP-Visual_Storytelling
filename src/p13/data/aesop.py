@@ -8,21 +8,29 @@ Expected raw layout (see ``data/README.md`` and ``data/download_aesop.py``)::
 
 Pipeline for :func:`prepare`:
 
-1. Read ``<split>.json`` (``train`` or ``test``; AESOP has no ``val`` split) and check unique IDs.
+1. Read ``<split>.json`` (``train`` or ``test``; AESOP has no ``val`` split), enforce unique IDs,
+   verify any per-item ``split`` field matches ``<split>``, and fail if ``train.json`` and
+   ``test.json`` share any ``storyid``.
 2. Resolve the 3 panel images by filename stem (JSON lists ``.png`` while disk holds ``.jpg``)
    and drop a whole story if any panel image is missing or broken.
 3. Resize kept images to long side <= ``cfg.data.max_image_side`` into
    ``data/images/aesop/<split>/``.
-4. Keep normal-cased English prose with original doll names: ``story`` joins the 3 panel texts,
-   ``dis`` keeps the 3 per-panel texts, and ``dii`` is empty.
-5. Write ``data/processed/aesop_<split>.jsonl``, ``aesop_<split>_groups.tsv`` (id -> id), and
+4. Apply light typography and sentence-boundary fixes to the raw human text (quotes, zero-width
+   spaces, punctuation spacing, and missing full stops between panels when the next panel starts
+   with a capital letter) while keeping human spelling, grammar, and doll names untouched.
+   ``dis`` and ``dii`` are both ``[]`` (AESOP has no separate image captions).
+5. Write ``data/processed/aesop_<split>.jsonl``, ``aesop_<split>_groups.tsv`` (grouped by the
+   SHA-256 of the 3 raw panel images so identical-panel stories share a bootstrap cluster), and
    the committed ID lists (``aesop_train_dev<N>`` and ``aesop_test_<n>``).
 """
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +47,23 @@ PANELS_PER_STORY = 3
 IMAGE_DIR_NAME = "image_renderings"
 DROP_REASONS = ("bad_length", "empty_story", "empty_panel", "missing_image", "broken_image")
 
+_QUOTE_TRANSLATION = str.maketrans(
+    {
+        "´": "'",
+        "‘": "'",
+        "’": "'",
+        "“": '"',
+        "”": '"',
+    }
+)
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<=\S) +([.,!?;:])")
+# Add missing space after a sentence period ("house.He", "Mr.Jeff", "grocery's.He", "dad.he")
+# without splitting initials/abbreviations ("a.m.", "Ph.D.", "t.v.", "o.k", "T.V.") or decimals.
+_SPACE_AFTER_DOT_RE = re.compile(r"(?<=[A-Za-z'][a-z])\.(?=[A-Za-z](?!\.))")
+_SPACE_AFTER_PUNCT_RE = re.compile(r"(?<=[A-Za-z])([,!?])(?=[A-Za-z])")
+_PANEL_END_PUNCT_RE = re.compile(r"""[.!?,;:"')\]-]$""")
+_NEXT_UPPER_RE = re.compile(r"""^["'(\[]*[A-Z]""")
+
 
 @dataclass(frozen=True)
 class RawStory:
@@ -47,11 +72,44 @@ class RawStory:
     panels: list[str]
 
 
-def _clean_panel(text: object) -> str:
-    return "" if text is None else " ".join(str(text).split())
+def normalize_panel(text: object) -> str:
+    """Normalise raw panel typography and punctuation spacing without changing words or spelling."""
+    if text is None:
+        return ""
+    cleaned = str(text).replace("\u200b", "").replace("…", "...").translate(_QUOTE_TRANSLATION)
+    cleaned = " ".join(cleaned.split())
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _SPACE_AFTER_DOT_RE.sub(". ", cleaned)
+    cleaned = _SPACE_AFTER_PUNCT_RE.sub(r"\1 ", cleaned)
+    return cleaned
 
 
-def read_json(path: Path) -> list[RawStory]:
+def join_panels(panels: list[str]) -> str:
+    """Join panel texts; insert `.` when a panel lacks end punctuation and the next starts upper."""
+    if not panels:
+        return ""
+    parts = [panels[0]]
+    for prev, curr in itertools.pairwise(panels):
+        needs_dot = (
+            bool(prev)
+            and bool(curr)
+            and not _PANEL_END_PUNCT_RE.search(prev)
+            and bool(_NEXT_UPPER_RE.match(curr))
+        )
+        parts.append((". " if needs_dot else " ") + curr)
+    return "".join(parts)
+
+
+def panel_group_id(panel_paths: list[Path]) -> str:
+    """Deterministic 16-hex-char cluster ID from the raw bytes of a story's 3 panel images."""
+    digest = hashlib.sha256()
+    for path in panel_paths:
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def read_json(path: Path, *, expected_split: str | None = None) -> list[RawStory]:
     """Parse ``train.json`` or ``test.json`` into ordered ``RawStory`` records."""
     with path.open(encoding="utf-8") as f:
         data = json.load(f)
@@ -71,16 +129,40 @@ def read_json(path: Path) -> list[RawStory]:
             raise ValueError(f"{path}: duplicate storyid {story_id!r}")
         seen.add(story_id)
 
+        item_split = item.get("split")
+        if (
+            expected_split is not None
+            and item_split is not None
+            and str(item_split).strip() != expected_split
+        ):
+            raise ValueError(
+                f"{path}: story {story_id!r} has split={item_split!r}, expected {expected_split!r}"
+            )
+
         raw_paths = item.get("image_path") or []
         raw_texts = item.get("text") or []
         stories.append(
             RawStory(
                 story_id=story_id,
                 panel_stems=[Path(str(p)).stem for p in raw_paths],
-                panels=[_clean_panel(t) for t in raw_texts],
+                panels=[normalize_panel(t) for t in raw_texts],
             )
         )
     return stories
+
+
+def check_no_split_overlap(raw_dir: Path, split: str, stories: list[RawStory]) -> None:
+    """Fail if ``train.json`` and ``test.json`` share any ``storyid``."""
+    other_split = "test" if split == "train" else "train"
+    other_path = raw_dir / f"{other_split}.json"
+    if not other_path.is_file():
+        return
+    other_ids = {s.story_id for s in read_json(other_path, expected_split=other_split)}
+    overlap = sorted({s.story_id for s in stories} & other_ids)
+    if overlap:
+        raise ValueError(
+            f"AESOP train.json and test.json share {len(overlap)} storyid(s), e.g. {overlap[:5]}"
+        )
 
 
 def build_records(
@@ -96,7 +178,7 @@ def build_records(
     records: list[StoryRecord] = []
 
     for story in stories:
-        panels = [_clean_panel(p) for p in story.panels]
+        panels = [normalize_panel(p) for p in story.panels]
         if (
             len(story.panel_stems) != PANELS_PER_STORY
             or len(panels) != PANELS_PER_STORY
@@ -140,8 +222,8 @@ def build_records(
                 dataset="aesop",
                 split=split,
                 images=images,
-                story=" ".join(panels),
-                dis=panels,
+                story=join_panels(panels),
+                dis=[],
                 dii=[],
             )
         )
@@ -154,6 +236,22 @@ def build_records(
         drops,
     )
     return records, drops
+
+
+def story_groups(
+    stories: list[RawStory], raw_image_dir: Path, kept_ids: set[str]
+) -> dict[str, str]:
+    """Map each kept story ID to its 3-panel image-sequence hash for cluster bootstrap."""
+    by_id = {s.story_id: s for s in stories if s.story_id in kept_ids}
+    out: dict[str, str] = {}
+    for story in stories:
+        if story.story_id not in by_id:
+            continue
+        story_dir = raw_image_dir / story.story_id
+        paths = [find_image(story_dir, stem) for stem in story.panel_stems]
+        assert all(p is not None for p in paths)
+        out[story.story_id] = panel_group_id([p for p in paths if p is not None])
+    return out
 
 
 def _write_id_lists(
@@ -191,7 +289,8 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
     if not raw_image_dir.is_dir():
         raise FileNotFoundError(f"{raw_image_dir} not found; run: python data/download_aesop.py")
 
-    stories = read_json(json_path)
+    stories = read_json(json_path, expected_split=split)
+    check_no_split_overlap(raw_dir, split, stories)
     records, drops = build_records(
         stories,
         split=split,
@@ -208,6 +307,7 @@ def prepare(cfg: ExperimentConfig, split: str) -> Path:
 
     n = write_jsonl(out_path, records)
     log.info("AESOP %s: wrote %d records to %s", split, n, out_path)
-    write_groups(groups_path(cfg.data.jsonl_dir, "aesop", split), {r.id: r.id for r in records})
+    groups = story_groups(stories, raw_image_dir, {r.id for r in records})
+    write_groups(groups_path(cfg.data.jsonl_dir, "aesop", split), groups)
     _write_id_lists(cfg, split, records, drops)
     return out_path

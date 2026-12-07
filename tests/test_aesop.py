@@ -17,6 +17,8 @@ from p13.data.aesop import (
     DROP_REASONS,
     RawStory,
     build_records,
+    join_panels,
+    normalize_panel,
     prepare,
     read_json,
 )
@@ -41,67 +43,134 @@ def _cfg(root: Path):
     )
 
 
-def _make_panel(directory: Path, name: str = "panel_0.jpg", size=(700, 400)) -> None:
+def _make_panel(
+    directory: Path, name: str = "panel_0.jpg", size=(700, 400), color: str = "blue"
+) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", size, "blue").save(directory / name)
+    Image.new("RGB", size, color).save(directory / name)
 
 
-def _write_aesop(root: Path, split: str, stories: list[dict], *, with_images: bool = True) -> None:
+def _write_aesop(
+    root: Path,
+    split: str,
+    stories: list[dict],
+    *,
+    with_images: bool = True,
+    colors: dict[str, str] | None = None,
+) -> None:
     aesop_dir = root / "raw" / "aesop"
     aesop_dir.mkdir(parents=True, exist_ok=True)
     (aesop_dir / f"{split}.json").write_text(json.dumps(stories), encoding="utf-8")
     if with_images:
         img_root = aesop_dir / "image_renderings"
         img_root.mkdir(parents=True, exist_ok=True)
+        palette = colors or {}
         for item in stories:
             sid = str(item["storyid"])
+            color = palette.get(sid, "blue")
             for idx in range(3):
-                _make_panel(img_root / sid, f"panel_{idx}.jpg")
+                _make_panel(img_root / sid, f"panel_{idx}.jpg", color=color)
 
 
-def _sample_stories() -> list[dict]:
+def _sample_stories(split: str | None = None) -> list[dict]:
+    def _tag(item: dict) -> dict:
+        return {**item, "split": split} if split is not None else item
+
     return [
-        {
-            "storyid": "0946",
-            "split": "test",
-            "text": [
-                "Colin watched soccer on TV.",
-                "One day Jared brought a ball.",
-                "Colin played with Bobby and Lizzy.",
-            ],
-            "image_path": [
-                "./data/image_renderings/0946/panel_0.png",
-                "./data/image_renderings/0946/panel_1.png",
-                "./data/image_renderings/0946/panel_2.png",
-            ],
-        },
-        {
-            "storyid": "0725",
-            "text": [
-                "Jenny walked to the park.\n",
-                "  She met Mike near the pond. ",
-                "They played ball until sunset.",
-            ],
-            "image_path": [
-                "./data/image_renderings/0725/panel_0.png",
-                "./data/image_renderings/0725/panel_1.png",
-                "./data/image_renderings/0725/panel_2.png",
-            ],
-        },
-        {
-            "storyid": "1002",
-            "text": ["Panel one.", "Panel two.", "Panel three."],
-            "image_path": [
-                "./data/image_renderings/1002/panel_0.png",
-                "./data/image_renderings/1002/panel_1.png",
-                "./data/image_renderings/1002/panel_2.png",
-            ],
-        },
+        _tag(
+            {
+                "storyid": "0946",
+                "text": [
+                    "Colin watched soccer on TV.",
+                    "One day Jared brought a ball.",
+                    "Colin played with Bobby and Lizzy.",
+                ],
+                "image_path": [
+                    "./data/image_renderings/0946/panel_0.png",
+                    "./data/image_renderings/0946/panel_1.png",
+                    "./data/image_renderings/0946/panel_2.png",
+                ],
+            }
+        ),
+        _tag(
+            {
+                "storyid": "0725",
+                "text": [
+                    "Jenny walked to the park.\n",
+                    "  She met Mike near the pond ",
+                    "They played ball until sunset.",
+                ],
+                "image_path": [
+                    "./data/image_renderings/0725/panel_0.png",
+                    "./data/image_renderings/0725/panel_1.png",
+                    "./data/image_renderings/0725/panel_2.png",
+                ],
+            }
+        ),
+        _tag(
+            {
+                "storyid": "1002",
+                "text": ["Panel one.", "Panel two.", "Panel three."],
+                "image_path": [
+                    "./data/image_renderings/1002/panel_0.png",
+                    "./data/image_renderings/1002/panel_1.png",
+                    "./data/image_renderings/1002/panel_2.png",
+                ],
+            }
+        ),
     ]
 
 
-def test_prepare_train_resolves_jpg_resizes_and_writes_dev_list(tmp_path):
-    _write_aesop(tmp_path, "train", _sample_stories())
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Let´s go, I´m ready\u200b…", "Let's go, I'm ready..."),
+        ("“Hello,” said ‘Mike’ .", "\"Hello,\" said 'Mike'."),
+        ("inside his house.He met Mr.Jeff", "inside his house. He met Mr. Jeff"),
+        ("grocery's.He saw Earth,but oh!you?How", "grocery's. He saw Earth, but oh! you? How"),
+        ("dinner together . Mike , wait !", "dinner together. Mike, wait!"),
+        ('9 a.m.!", Ph.D. and T.V. or t.v. o.k', '9 a.m.!", Ph.D. and T.V. or t.v. o.k'),
+        (
+            "COVID-19 cost 3.5 million, 1,000 becuase cour",
+            "COVID-19 cost 3.5 million, 1,000 becuase cour",
+        ),
+    ],
+)
+def test_normalize_panel_fixes_typography_and_spacing_while_keeping_abbreviations_and_typos(
+    raw, expected
+):
+    assert normalize_panel(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("panels", "expected"),
+    [
+        (
+            ["This worried Jane a lot", "Jane worried much", "she tried again."],
+            "This worried Jane a lot. Jane worried much she tried again.",
+        ),
+        (
+            ["He paused and said,", "The boys laughed", '"Stop"'],
+            'He paused and said, The boys laughed. "Stop"',
+        ),
+        (
+            ['She shouted "Run!"', "Everyone ran", "- They hid."],
+            'She shouted "Run!" Everyone ran - They hid.',
+        ),
+    ],
+)
+def test_join_panels_inserts_period_only_before_capital_sentence_starts(panels, expected):
+    assert join_panels(panels) == expected
+
+
+def test_prepare_train_resolves_jpg_resizes_sets_empty_dis_and_groups_identical_panels(tmp_path):
+    # 0946 and 0725 get identical blue panels; 1002 gets red panels -> 2 distinct group hashes.
+    _write_aesop(
+        tmp_path,
+        "train",
+        _sample_stories(),
+        colors={"0946": "blue", "0725": "blue", "1002": "red"},
+    )
     cfg = _cfg(tmp_path)
 
     out = prepare(cfg, "train")
@@ -115,31 +184,26 @@ def test_prepare_train_resolves_jpg_resizes_and_writes_dev_list(tmp_path):
         "Colin watched soccer on TV. One day Jared brought a ball. "
         "Colin played with Bobby and Lizzy."
     )
-    assert records[0].dis == [
-        "Colin watched soccer on TV.",
-        "One day Jared brought a ball.",
-        "Colin played with Bobby and Lizzy.",
-    ]
+    assert records[0].dis == []
     assert records[0].dii == []
-    assert records[1].dis == [
-        "Jenny walked to the park.",
-        "She met Mike near the pond.",
-        "They played ball until sunset.",
-    ]
+    # Panel 2 of 0725 lacked a final period before uppercase "They".
+    assert records[1].story == (
+        "Jenny walked to the park. She met Mike near the pond. They played ball until sunset."
+    )
 
     for img_path in records[0].images:
         with Image.open(img_path) as im:
             assert max(im.size) == 448
 
+    groups = read_groups(tmp_path / "processed" / "aesop_train_groups.tsv")
+    assert set(groups) == {"0946", "0725", "1002"}
+    assert groups["0946"] == groups["0725"]
+    assert groups["0946"] != groups["1002"]
+
     dev_path = tmp_path / "splits" / "aesop_train_dev2.txt"
     dev_ids = read_ids(dev_path)
     assert len(dev_ids) == 2
     assert set(dev_ids) <= {"0946", "0725", "1002"}
-    assert read_groups(tmp_path / "processed" / "aesop_train_groups.tsv") == {
-        "0946": "0946",
-        "0725": "0725",
-        "1002": "1002",
-    }
 
     first = dev_path.read_text(encoding="utf-8")
     prepare(cfg, "train")
@@ -147,18 +211,13 @@ def test_prepare_train_resolves_jpg_resizes_and_writes_dev_list(tmp_path):
 
 
 def test_prepare_test_writes_count_list_and_checks_committed_ids(tmp_path):
-    _write_aesop(tmp_path, "test", _sample_stories())
+    _write_aesop(tmp_path, "test", _sample_stories(split="test"))
     cfg = _cfg(tmp_path)
 
     prepare(cfg, "test")
 
     test_list = tmp_path / "splits" / "aesop_test_3.txt"
     assert read_ids(test_list) == ["0725", "0946", "1002"]
-    assert read_groups(tmp_path / "processed" / "aesop_test_groups.tsv") == {
-        "0946": "0946",
-        "0725": "0725",
-        "1002": "1002",
-    }
 
     first = test_list.read_text(encoding="utf-8")
     prepare(cfg, "test")
@@ -171,6 +230,32 @@ def test_prepare_test_writes_count_list_and_checks_committed_ids(tmp_path):
     with pytest.raises(RuntimeError, match="not built here"):
         prepare(cfg, "test")
     assert [p.name for p in (tmp_path / "splits").iterdir()] == ["aesop_test_3.txt"]
+
+
+def test_prepare_rejects_train_test_storyid_overlap_and_wrong_split_field(tmp_path):
+    _write_aesop(tmp_path, "train", _sample_stories())
+    _write_aesop(tmp_path, "test", [_sample_stories(split="test")[0]])  # shares storyid 0946
+    cfg = _cfg(tmp_path)
+
+    with pytest.raises(ValueError, match=r"share 1 storyid"):
+        prepare(cfg, "test")
+
+    bad_split = tmp_path / "bad_split.json"
+    bad_split.write_text(
+        json.dumps(
+            [
+                {
+                    "storyid": "9999",
+                    "split": "train",
+                    "text": ["a.", "b.", "c."],
+                    "image_path": ["0.png", "1.png", "2.png"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expected 'test'"):
+        read_json(bad_split, expected_split="test")
 
 
 def test_build_records_counts_every_drop_reason(tmp_path):
@@ -246,13 +331,13 @@ def test_prepare_fails_when_raw_files_or_images_are_missing(tmp_path):
     with pytest.raises(FileNotFoundError, match=r"download_aesop\.py"):
         prepare(cfg, "test")
 
-    _write_aesop(tmp_path, "test", _sample_stories(), with_images=False)
+    _write_aesop(tmp_path, "test", _sample_stories(split="test"), with_images=False)
     with pytest.raises(FileNotFoundError, match="image_renderings"):
         prepare(cfg, "test")
 
 
 def test_prepare_keeps_old_jsonl_when_nothing_is_built(tmp_path):
-    _write_aesop(tmp_path, "test", _sample_stories())
+    _write_aesop(tmp_path, "test", _sample_stories(split="test"))
     cfg = _cfg(tmp_path)
     out = prepare(cfg, "test")
     before = out.read_text(encoding="utf-8")
