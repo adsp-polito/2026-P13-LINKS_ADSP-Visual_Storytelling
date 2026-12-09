@@ -12,6 +12,7 @@ from typing import TypeAlias
 from p13.common.config import ExperimentConfig
 from p13.common.jsonl import read_jsonl
 from p13.common.schema import GeneratedStory, StoryRecord
+from p13.common.subset import read_split_records
 
 log = logging.getLogger(__name__)
 
@@ -321,7 +322,7 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
        ``(dataset, split)``: datasets are never pooled. The same story twice
        in one system is an error, even across files. ``model`` / ``adapter`` are only used
        for grouping, never to compute a score.
-    3. Load the cleaned references from ``<jsonl_dir>/<dataset>_<split>.jsonl``. A story
+    3. Load the cleaned references (:func:`p13.common.subset.read_split_records`). A story
        without a reference is an error: eval must never quietly run on fewer stories.
        The final split of a dataset (``eval.final_split``: VIST test, VWP val, AESOP test)
        is refused unless ``eval.allow_test`` is true (final numbers only).
@@ -367,7 +368,7 @@ def evaluate(cfg: ExperimentConfig, story_files: list[Path], *, with_human: bool
             f"refusing to score the test split ({', '.join(final)}, eval.final_split): it stays "
             "untouched until the final numbers (set eval.allow_test=true for those)"
         )
-    refs = _load_refs(Path(cfg.data.jsonl_dir), dataset_splits)
+    refs = _load_refs(cfg, dataset_splits)
     for group, gens in groups.items():
         _check_refs_exist(group, gens, refs)
     if with_human:
@@ -543,16 +544,10 @@ def _group_stories(story_files: list[Path]) -> dict[Group, list[GeneratedStory]]
     }
 
 
-def _load_refs(jsonl_dir: Path, dataset_splits: set[tuple[str, str]]) -> Refs:
+def _load_refs(cfg: ExperimentConfig, dataset_splits: set[tuple[str, str]]) -> Refs:
     refs: Refs = {}
     for dataset, split in sorted(dataset_splits):
-        path = jsonl_dir / f"{dataset}_{split}.jsonl"
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"{path} not found: the reference stories for {dataset}/{split} are needed "
-                f"(run p13-prepare, or set data.jsonl_dir)"
-            )
-        for r in read_jsonl(path, StoryRecord):
+        for r in read_split_records(cfg, dataset, split):
             refs[(r.dataset, r.split, r.id)] = r
     return refs
 
@@ -562,7 +557,7 @@ def _check_refs_exist(group: Group, gens: list[GeneratedStory], refs: Refs) -> N
     if absent:
         raise ValueError(
             f"{len(absent)} of {len(gens)} stories for {_group_label(group)} have no "
-            f"reference story (e.g. {absent[0]}); is data.jsonl_dir the right folder?"
+            f"reference story (e.g. {absent[0]}); are data.jsonl_dir and data.sets_dir right?"
         )
 
 
