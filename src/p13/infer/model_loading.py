@@ -82,6 +82,14 @@ def plan_load(
     )
 
 
+def _has_native_bf16(torch_mod: Any) -> bool:
+    """True only when CUDA has native bfloat16 hardware (excludes T4 software emulation)."""
+    try:
+        return bool(torch_mod.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch_mod.cuda.is_bf16_supported())
+
+
 def load_model(cfg: ExperimentConfig, adapter: str | None = None) -> tuple[Any, Any]:
     """Return ``(model, processor)`` in eval mode. ``adapter`` overrides ``cfg.model.adapter``."""
     import torch
@@ -93,7 +101,7 @@ def load_model(cfg: ExperimentConfig, adapter: str | None = None) -> tuple[Any, 
         adapter,
         cuda=cuda,
         mps=torch.backends.mps.is_available(),
-        bf16_supported=cuda and torch.cuda.is_bf16_supported(),
+        bf16_supported=cuda and _has_native_bf16(torch),
     )
     log.info(
         "loading %s on %s (dtype=%s, 4bit=%s, adapter=%s)",
