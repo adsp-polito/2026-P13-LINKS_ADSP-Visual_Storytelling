@@ -56,6 +56,7 @@ from typing import Any, Protocol
 
 from p13.common.config import ExperimentConfig
 from p13.common.schema import GeneratedStory
+from p13.common.subset import data_dir
 
 log = logging.getLogger(__name__)
 
@@ -282,7 +283,7 @@ def _ner_group(gens: list[GeneratedStory], cfg: ExperimentConfig) -> dict[Any, f
     out: dict[Any, float] = {}
     rows: list[dict[str, Any]] = []
     for g in gens:
-        characters = story_characters(g, cfg.data.jsonl_dir)
+        characters = story_characters(g, str(data_dir(cfg, "vwp")))
         names = {**listed, **dict.fromkeys(characters, CHARACTER_SOURCE)}
         spans = [
             Span(s.text, CHARACTER_SOURCE) if name_key(s.text) in characters else s

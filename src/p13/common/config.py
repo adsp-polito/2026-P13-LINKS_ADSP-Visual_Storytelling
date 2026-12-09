@@ -54,6 +54,7 @@ class DataSection:
     datasets: list[str] = field(default_factory=lambda: ["vist"])
     split: Literal["train", "val", "test"] = "val"
     jsonl_dir: str = "data/processed"
+    sets_dir: str | None = None
     raw_dir: str = "data/raw"
     image_dir: str = "data/images"
     splits_dir: str = "data/splits"

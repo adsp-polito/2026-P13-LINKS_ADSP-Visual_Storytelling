@@ -44,9 +44,8 @@ from typing import Any, Protocol
 import numpy as np
 
 from p13.common.config import ExperimentConfig
-from p13.common.jsonl import read_jsonl
 from p13.common.schema import GeneratedStory, StoryRecord
-from p13.common.subset import read_ids
+from p13.common.subset import read_ids, read_split_records
 
 log = logging.getLogger(__name__)
 
@@ -504,13 +503,7 @@ def check_calibration_overlap(gens: list[GeneratedStory], cfg: ExperimentConfig)
 
 
 def _load_references(cfg: ExperimentConfig, dataset: str, split: str) -> list[StoryRecord]:
-    path = Path(cfg.data.jsonl_dir) / f"{dataset}_{split}.jsonl"
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"{path} not found: the reference stories of {dataset} are needed "
-            "(run p13-prepare, or limit data.datasets)"
-        )
-    return read_jsonl(path, StoryRecord)
+    return read_split_records(cfg, dataset, split)
 
 
 def _select(refs: list[StoryRecord], ids_path: Path) -> list[StoryRecord]:

@@ -37,20 +37,67 @@ def subset_file(splits_dir: str | Path, dataset: str, split: str, tag: str) -> P
     return Path(splits_dir) / f"{dataset}_{split}_{tag}.txt"
 
 
+SET_STORIES_FILE = "stories.jsonl"
+
+
+def data_dir(cfg: ExperimentConfig, dataset: str) -> Path:
+    """Folder of the side files of ``dataset`` (``<dataset>_<split>_groups.tsv``, VWP characters
+    and movies): ``data.jsonl_dir``, or ``<data.sets_dir>/<dataset>`` when ``data.sets_dir`` is set.
+    """
+    if cfg.data.sets_dir is None:
+        return Path(cfg.data.jsonl_dir)
+    return Path(cfg.data.sets_dir) / dataset
+
+
+def read_split_records(cfg: ExperimentConfig, dataset: str, split: str) -> list[StoryRecord]:
+    """Every story of ``dataset`` / ``split``.
+
+    Without ``data.sets_dir``: ``<data.jsonl_dir>/<dataset>_<split>.jsonl``. With it: the stories
+    of every ``<data.sets_dir>/<dataset>/<set>/stories.jsonl`` whose ``split`` field (the source
+    split) is ``split``, with relative image paths resolved against their set folder. Raises if
+    nothing is found or an id appears in two sets.
+    """
+    if cfg.data.sets_dir is None:
+        path = Path(cfg.data.jsonl_dir) / f"{dataset}_{split}.jsonl"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{path} not found; run p13-prepare, unpack the processed JSONL, "
+                "or set data.sets_dir"
+            )
+        return read_jsonl(path, StoryRecord)
+    root = Path(cfg.data.sets_dir) / dataset
+    files = sorted(root.glob(f"*/{SET_STORIES_FILE}"))
+    if not files:
+        raise FileNotFoundError(f"no {root}/<set>/{SET_STORIES_FILE} found (data.sets_dir)")
+    records: list[StoryRecord] = []
+    seen: dict[str, Path] = {}
+    for file in files:
+        for r in read_jsonl(file, StoryRecord):
+            if r.dataset != dataset:
+                raise ValueError(f"{file} holds a {r.dataset} story ({r.id}), not {dataset}")
+            if r.split != split:
+                continue
+            if r.id in seen:
+                raise ValueError(
+                    f"{dataset} {split} story {r.id} is in both {seen[r.id]} and {file}"
+                )
+            seen[r.id] = file
+            images = [p if Path(p).is_absolute() else str(file.parent / p) for p in r.images]
+            records.append(r.model_copy(update={"images": images}))
+    if not records:
+        raise FileNotFoundError(f"no {dataset} {split} stories in {root}/<set>/{SET_STORIES_FILE}")
+    return records
+
+
 def load_subset_records(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]:
     """Stories of ``dataset`` / ``cfg.data.split`` selected by ``cfg.data.subset``.
 
-    ``"full"`` returns every record of the JSONL file. Any other tag returns the records
-    listed in :func:`subset_file`, in list order. Raises if the JSONL or the list file is
-    missing, or if the list names an id that is not in the JSONL file.
+    The stories come from :func:`read_split_records`. ``"full"`` returns all of them. Any other
+    tag returns the records listed in :func:`subset_file`, in list order. Raises if the stories
+    or the list file are missing, or if the list names an id that is not among the stories.
     """
     split = cfg.data.split
-    jsonl_path = Path(cfg.data.jsonl_dir) / f"{dataset}_{split}.jsonl"
-    if not jsonl_path.is_file():
-        raise FileNotFoundError(
-            f"{jsonl_path} not found; run p13-prepare or unpack the processed JSONL first"
-        )
-    records = read_jsonl(jsonl_path, StoryRecord)
+    records = read_split_records(cfg, dataset, split)
     if cfg.data.subset == "full":
         return records
     ids_path = subset_file(cfg.data.splits_dir, dataset, split, cfg.data.subset)
@@ -63,7 +110,8 @@ def load_subset_records(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord
     missing = [i for i in want if i not in by_id]
     if missing:
         raise RuntimeError(
-            f"{ids_path} lists {len(missing)} id(s) missing from {jsonl_path} (e.g. {missing[0]})"
+            f"{ids_path} lists {len(missing)} id(s) missing from the {dataset} {split} stories "
+            f"(e.g. {missing[0]})"
         )
     return [by_id[i] for i in want]
 
