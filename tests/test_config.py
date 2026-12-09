@@ -104,6 +104,7 @@ def test_prompts_text():
     p3 = get_prompt("P3")
     assert "third-person past tense" in p3
     assert "4 to 7 complete sentences" in p3
+    assert "50 to 80 words" in p3
     assert "distinguishing children from adults" in p3
     assert "without inventing proper names" in p3
     assert "camera" not in p3.lower()
