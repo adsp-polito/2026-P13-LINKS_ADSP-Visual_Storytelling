@@ -66,7 +66,7 @@ work independently and evaluation never needs to know which model wrote a story.
 {"id": "45530", "dataset": "vist", "split": "val", "images": ["data/images/vist/val/1.jpg", ...],
  "story": "...", "dis": ["...", ...], "dii": ["...", ...]}
 
-// generated story (outputs/<E-id>_<name>/stories_*.jsonl)
+// generated story (outputs/<E-id>_<name>/stories_<dataset>_<split>_<subset>_<prompt>.jsonl)
 {"id": "45530", "dataset": "vist", "split": "val", "model": "Qwen/Qwen3-VL-2B-Instruct",
  "adapter": null, "prompt_id": "P1", "story": "...", "gen_config": {"max_new_tokens": 256}}
 ```
@@ -89,7 +89,7 @@ p13-generate --config configs/e0_zeroshot.yaml                        # zero-sho
 p13-train    --config configs/e1_lora_2b_6gb.yaml                     # QLoRA on a ~6 GB GPU
 p13-train    --config configs/e1_lora_4b_24gb.yaml                    # LoRA on a 24 GB GPU
 p13-generate --config configs/e1_lora_2b_6gb.yaml --set model.adapter=outputs/E1_lora_2b_6gb/adapter
-p13-eval     --config configs/e0_zeroshot.yaml --stories outputs/E0_zeroshot_2b/stories_*.jsonl
+p13-eval     --config configs/e0_zeroshot.yaml --stories outputs/E0_zeroshot_2b/stories_*_dev200_*.jsonl
 ```
 
 **Switching GPU** – only these keys matter: `model.name` (2B/4B/8B), `model.load_in_4bit`,

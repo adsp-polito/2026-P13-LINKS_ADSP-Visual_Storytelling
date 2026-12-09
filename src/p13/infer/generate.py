@@ -7,9 +7,10 @@ Owner: Behrad. The same code path serves:
 
 Design highlights:
 
-* Pure helpers (:func:`load_split_records`, :func:`build_messages`, :func:`clean_story_text`,
-  :func:`build_gen_kwargs`, :func:`gen_config_dict`, :func:`is_truncated`,
-  :func:`load_existing_stories`) have no ``torch`` dependency so they run in CPU-only CI.
+* Pure helpers (:func:`load_split_records`, :func:`stories_path`, :func:`build_messages`,
+  :func:`clean_story_text`, :func:`build_gen_kwargs`, :func:`gen_config_dict`,
+  :func:`is_truncated`, :func:`load_existing_stories`) have no ``torch`` dependency so they
+  run in CPU-only CI.
 * :func:`generate` validates existing output settings before resuming, warns when any story
   hits ``max_new_tokens`` without an EOS token, supports batched generation, and skips
   loading model weights if all output files are already complete.
@@ -49,6 +50,11 @@ def load_split_records(cfg: ExperimentConfig, dataset: str) -> list[StoryRecord]
     done by :func:`p13.common.subset.load_subset_records`, which evaluation uses too.
     """
     return load_subset_records(cfg, dataset)
+
+
+def stories_path(run_dir: Path, dataset: str, split: str, subset: str, prompt_id: str) -> Path:
+    """Output JSONL path for one ``(dataset, split, subset, prompt_id)`` run."""
+    return run_dir / f"stories_{dataset}_{split}_{subset}_{prompt_id}.jsonl"
 
 
 def build_messages(image_paths: Sequence[str | Path], prompt_text: str) -> list[dict[str, Any]]:
@@ -134,11 +140,13 @@ def load_existing_stories(
     adapter: str | None,
     prompt_id: str,
     expected_gen_config: dict[str, Any],
+    allowed_ids: set[str] | None = None,
 ) -> list[GeneratedStory]:
     """Load already-generated stories from ``out_path`` and verify settings match ``cfg``.
 
     Raises :class:`RuntimeError` if any existing story was produced with a different model,
-    adapter, prompt, dataset/split, or ``gen_config`` (for example ``max_new_tokens``).
+    adapter, prompt, dataset/split, or ``gen_config`` (for example ``max_new_tokens``), or if
+    ``allowed_ids`` is given and an ID falls outside the requested subset.
     """
     if not out_path.is_file():
         return []
@@ -153,6 +161,14 @@ def load_existing_stories(
                 f"gen_config={s.gen_config}) do not match current config "
                 f"(model={model_name!r}, adapter={adapter!r}, prompt_id={prompt_id!r}, "
                 f"gen_config={expected_gen_config}); use a new experiment.name or delete {out_path}"
+            )
+    if allowed_ids is not None:
+        unexpected = [s.id for s in existing if s.id not in allowed_ids]
+        if unexpected:
+            raise RuntimeError(
+                f"cannot resume {out_path}: existing file contains {len(unexpected)} story id(s) "
+                f"outside requested subset (e.g. {unexpected[0]!r}); "
+                f"use a new experiment.name or delete {out_path}"
             )
     log.info("resuming %s: %d stories already generated", out_path, len(existing))
     return existing
@@ -254,11 +270,13 @@ def generate(
     pad_id: int | None = None
     written_files: list[Path] = []
 
+    subset = cfg.data.subset
     for dataset in cfg.data.datasets:
         records = load_split_records(cfg, dataset)
+        want_ids = {r.id for r in records}
         for pid in cfg.prompt.ids:
             prompt_text = get_prompt(pid, cfg.prompt.file)
-            out_path = cfg.run_dir / f"stories_{dataset}_{cfg.data.split}_{pid}.jsonl"
+            out_path = stories_path(cfg.run_dir, dataset, cfg.data.split, subset, pid)
             existing = load_existing_stories(
                 out_path,
                 dataset=dataset,
@@ -267,15 +285,17 @@ def generate(
                 adapter=cfg.model.adapter,
                 prompt_id=pid,
                 expected_gen_config=meta_gen_cfg,
+                allowed_ids=want_ids,
             )
             done_ids = {s.id for s in existing}
             pending = [r for r in records if r.id not in done_ids]
 
             if not pending:
                 log.info(
-                    "%s/%s/%s: all %d stories already exist in %s",
+                    "%s/%s/%s/%s: all %d stories already exist in %s",
                     dataset,
                     cfg.data.split,
+                    subset,
                     pid,
                     len(existing),
                     out_path,
@@ -295,7 +315,7 @@ def generate(
 
             for start in tqdm(
                 range(0, len(pending), batch_size),
-                desc=f"{dataset}/{cfg.data.split}/{pid}",
+                desc=f"{dataset}/{cfg.data.split}/{subset}/{pid}",
                 leave=False,
             ):
                 batch = pending[start : start + batch_size]
@@ -329,10 +349,11 @@ def generate(
             n_new = len(pending)
             avg_tokens = total_tokens / n_new
             log.info(
-                "%s/%s/%s: generated %d new stories (%d total) -> %s "
+                "%s/%s/%s/%s: generated %d new stories (%d total) -> %s "
                 "(%.2fs/story, avg %.0f input tokens/story)",
                 dataset,
                 cfg.data.split,
+                subset,
                 pid,
                 n_new,
                 len(outputs),
@@ -342,10 +363,11 @@ def generate(
             )
             if truncated_ids:
                 log.warning(
-                    "%s/%s/%s: %d/%d stories hit max_new_tokens=%d without EOS and may be "
+                    "%s/%s/%s/%s: %d/%d stories hit max_new_tokens=%d without EOS and may be "
                     "truncated (e.g. id=%s); consider raising generation.max_new_tokens",
                     dataset,
                     cfg.data.split,
+                    subset,
                     pid,
                     len(truncated_ids),
                     n_new,
