@@ -64,6 +64,12 @@ def _run(
 
 # ---------------------------------------------------------------- p13-prepare
 
+DATASET_SPLITS: dict[str, tuple[str, ...]] = {
+    "vist": ("train", "val", "test"),
+    "vwp": ("train", "val"),
+    "aesop": ("train", "test"),
+}
+
 
 def _prepare(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
     from p13.data import aesop, vist, vwp
@@ -71,7 +77,11 @@ def _prepare(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
     loaders = {"vist": vist.prepare, "vwp": vwp.prepare, "aesop": aesop.prepare}
     splits = ["train", "val", "test"] if args.split == "all" else [args.split or cfg.data.split]
     for ds in cfg.data.datasets:
+        valid = DATASET_SPLITS[ds]
         for split in splits:
+            if split not in valid:
+                log.info("%s has no %s split, skipping (valid: %s)", ds, split, ", ".join(valid))
+                continue
             out = loaders[ds](cfg, split)
             log.info("wrote %s", out)
 

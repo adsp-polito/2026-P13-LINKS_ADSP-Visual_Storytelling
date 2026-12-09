@@ -15,7 +15,7 @@ data/splits/               id lists: <dataset>_<split>_<tag>.txt          – CO
 |---|---|---|---|---|
 | VIST | Flickr photo albums | 5 | DII, DIS, SIS | https://visionandlanguage.net/VIST/ – see `download_vist.sh` |
 | VWP | Movie shots | 5–9 | SIS | https://huggingface.co/datasets/tonyhong/vwp (v2.1) – see `download_vwp.py` |
-| AESOP | Clip-art panels | 3 | SIS | TODO |
+| AESOP | Clip-art panels | 3 | SIS | https://github.com/adobe-research/aesop (v1.0) - see `download_aesop.py` |
 
 Eval resource: `python data/download_concreteness.py` writes the Brysbaert et al. (2014)
 concreteness ratings (official supplementary .xlsx, converted) to
@@ -70,9 +70,14 @@ the E0 configs). `p13-prepare` writes each list once (seed 42) and never overwri
 |---|---|---|---|
 | VIST | – (not prepared yet) | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
 | VWP | `vwp_train_5265` | `vwp_train_dev200` | `vwp_val_791` |
+| AESOP | - | `aesop_train_dev200` | `aesop_test_991` |
+
+`aesop_train_dev200` is only for metric calibration (and zero-shot format sanity checks);
+never train on `aesop_train.jsonl`.
 
 `p13-prepare` also writes `data/processed/<dataset>_<split>_groups.tsv` (`id`, `group`; the
-VWP scene or the VIST album) for the cluster bootstrap in eval. It is gitignored and shared with the JSONL.
+VWP scene, the VIST album, or the AESOP 3-panel image hash) for the cluster bootstrap in eval.
+It is gitignored and shared with the JSONL.
 For VWP it also writes `vwp_<split>_movies.tsv` (same format; the group is the movie, CSV
 `imdb_id`) and `vwp_<split>_characters.tsv` (`id`, `characters`: the story's CSV
 `char0`–`char4` names joined by `|`, as written, repeats removed; empty if the story has
@@ -86,6 +91,42 @@ story is checked against the names of its whole movie in train and val together.
 `p13-prepare` for VWP train and val before eval, and copy all four with the JSONL when the
 processed data moves to another machine (e.g. Colab).
 
+## AESOP (Abstract Encoding of Stories, Objects and Pictures)
+
+- Paper: Ravi et al., ICCV 2021 - https://github.com/adobe-research/aesop
+- Files: `python data/download_aesop.py` downloads the v1.0 release archives (`data.tar.gz`
+  and `previews.tar.gz`, SHA-256 verified) into `data/raw/aesop/archives/` and extracts
+  `train.json` (6,024 stories), `test.json` (991 stories), `character_names.json`,
+  `objects.json`, and clean panel renders under `data/raw/aesop/image_renderings/<id>/`.
+  It skips `previews/previews/` because those strips have story text drawn on the image.
+  The 2.1 GB of `.tar.gz` files stay in `data/raw/aesop/archives/` for offline re-extraction;
+  pass `--delete-archives` (or delete `archives/` after unpacking) to free 2.1 GB (doing so
+  turns off local archive reuse on the next run).
+- Images and counts: the raw JSON lists `panel_0.png`..`panel_2.png`, while the rendered
+  files on disk are `panel_0.jpg`..`panel_2.jpg` (700x400 RGB). `p13-prepare` resolves each
+  panel by filename stem, checks that `train.json` and `test.json` share no `storyid` and
+  match their `split` field, and resizes kept panels to long side <= 448 px (`train`: 6,024
+  of 6,024 kept, 0 dropped; `test`: 991 of 991 kept, 0 dropped).
+- Text (raw human prose + our 3 light surface fixes): the paper ships raw crowdsourced text
+  (with human typos, occasional first-person or script-style dialogue, and the 20 fixed doll
+  names from `character_names.json` in 908/991 test stories). We keep human spelling,
+  grammar, and doll names untouched (so `model="human"` naturally shows high `halluc_ner` on
+  AESOP, noted in the report), set `dis` and `dii` to `[]` (AESOP has no image captions), and
+  apply only 3 surface fixes before joining the 3 panels into `story`:
+  1. Turn `` ` ``, `´`, `‘`, `’` into `'`, `“`, `”` into `"`, `…` into `...`, and remove `\u200b`.
+  2. Remove spaces before `.,!?;:` and add a missing space after sentence `.` and `,!?` when
+     followed by a letter (`house.He` -> `house. He`), keeping abbreviations (`a.m.`,
+     `Ph.D.`, `T.V.`), decimals, and `COVID-19` intact.
+  3. Insert `.` between two panels when the first has no ending punctuation and the next
+     starts with a capital letter or dialogue dash (`- `) (avoids run-on merges for `RoViST-C`).
+- Splits and groups: AESOP has only `train` and `test` (no `val` split; `p13-prepare` skips
+  `val` cleanly). We hold out AESOP as an unseen visual domain test set:
+  - calibration only = `aesop_train_dev200`: 200 stories sampled from `train.json` (seed 42);
+    never train on `aesop_train.jsonl`.
+  - test = `aesop_test_991`: all 991 stories in `test.json`.
+  - `aesop_<split>_groups.tsv` groups stories by the SHA-256 of their 3 raw panel images so
+    duplicate-panel submissions share one cluster in the eval bootstrap.
+
 ## Licensing / GDPR
 
 VIST photos are Flickr images of real people. They are used for research only, are never
@@ -95,14 +136,20 @@ and `tests/test_repo_hygiene.py`). Check each dataset's terms before use.
 VWP stories are Apache-2.0; the movie shots belong to their copyright holders (see each
 `imdb_id`) and are for academic use only. The same rule applies: never commit them.
 
+AESOP code and dataset are under Adobe Research's non-commercial research license (academic
+research and teaching only). Never commit raw files or rendered panels.
+
 ## Pipeline
 
 ```bash
 bash data/download_vist.sh                  # manual steps documented inside
 python data/download_vwp.py --split val     # CSV + shot images (needs the venv)
+python data/download_aesop.py               # v1.0 JSON + clean panel images (needs the venv)
 p13-prepare --config configs/e0_zeroshot.yaml --split val  --set "data.datasets=[vist,vwp]"
-p13-prepare --config configs/e0_zeroshot.yaml --split test --set "data.datasets=[vist]"
+p13-prepare --config configs/e0_zeroshot.yaml --split test --set "data.datasets=[vist,aesop]"
+p13-prepare --config configs/e0_zeroshot.yaml --split train --set "data.datasets=[aesop]"
 ```
 
-Run one split at a time: `--split all` runs train first (it fails if the train images are not
-downloaded) and VWP refuses its blind test split.
+Run one split at a time when only part of a dataset is downloaded: `--split all` skips splits
+a dataset does not have (VWP's blind `test` and AESOP's `val`), and runs `train` first (so it
+fails if the train images are not downloaded).
