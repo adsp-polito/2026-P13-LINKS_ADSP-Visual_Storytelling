@@ -630,6 +630,22 @@ def resolve_device(name: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
+def load_owl(region_model: str, device: str, dtype: str) -> tuple[Any, Any]:
+    """OWLv2 model and processor, loaded once per process and shared by GROOViST (region
+    boxes) and the object check (:mod:`p13.eval.objects`), so one copy sits in GPU memory."""
+    import torch
+    from transformers import Owlv2ForObjectDetection, Owlv2Processor
+
+    log.info("loading %s on %s in %s", region_model, device, dtype)
+    model = (
+        Owlv2ForObjectDetection.from_pretrained(region_model, dtype=getattr(torch, dtype))
+        .to(device)
+        .eval()
+    )
+    return model, Owlv2Processor.from_pretrained(region_model)
+
+
+@functools.lru_cache(maxsize=1)
 def _load_backend(
     spacy_model: str,
     clip_model: str,
@@ -657,12 +673,7 @@ class _ModelBackend:
     ) -> None:
         import spacy
         import torch
-        from transformers import (
-            CLIPModel,
-            CLIPProcessor,
-            Owlv2ForObjectDetection,
-            Owlv2Processor,
-        )
+        from transformers import CLIPModel, CLIPProcessor
 
         log.info(
             "groovist: loading %s, %s, %s on %s in %s",
@@ -681,12 +692,7 @@ class _ModelBackend:
         self._nlp = spacy.load(spacy_model)
         self._clip = CLIPModel.from_pretrained(clip_model, dtype=self._dtype).to(device).eval()
         self._clip_proc = CLIPProcessor.from_pretrained(clip_model)
-        self._owl = (
-            Owlv2ForObjectDetection.from_pretrained(region_model, dtype=self._dtype)
-            .to(device)
-            .eval()
-        )
-        self._owl_proc = Owlv2Processor.from_pretrained(region_model)
+        self._owl, self._owl_proc = load_owl(region_model, device, dtype)
         self._regions: dict[str, np.ndarray] = {}
 
     def noun_chunks(self, text: str) -> list[list[Token]]:

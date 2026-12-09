@@ -360,3 +360,54 @@ def test_threshold_line_loads_back_into_the_config():
 def test_config_rejects_bad_object_settings(override, message):
     with pytest.raises(ConfigError, match=message):
         load_config("configs/e0_zeroshot.yaml", [override])
+
+
+@pytest.fixture
+def clean_model_caches():
+    caches = (gv.load_owl, gv._load_backend, objects._load_detector)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
+
+
+def test_groovist_and_the_object_check_share_one_owlv2(monkeypatch, clean_model_caches):
+    import sys
+    import types
+
+    loads = []
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeOwl:
+        @staticmethod
+        def from_pretrained(name, dtype=None):
+            loads.append((name, dtype))
+            return FakeModel()
+
+    class FakePretrained:
+        @staticmethod
+        def from_pretrained(name, dtype=None):
+            return FakeModel()
+
+    fake_transformers = types.SimpleNamespace(
+        Owlv2ForObjectDetection=FakeOwl,
+        Owlv2Processor=FakePretrained,
+        CLIPModel=FakePretrained,
+        CLIPProcessor=FakePretrained,
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(float32="f32"))
+    monkeypatch.setitem(sys.modules, "spacy", types.SimpleNamespace(load=lambda name: None))
+    cfg = load_config("configs/e0_zeroshot.yaml", ["eval.device=cpu", "eval.dtype=float32"])
+    detector = objects.load_detector(cfg)
+    backend = gv.load_backend(cfg)
+    assert loads == [(cfg.eval.region_model, "f32")]
+    assert detector._owl is backend._owl
+    assert detector._proc is backend._owl_proc
