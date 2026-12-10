@@ -24,7 +24,7 @@ prompts:
       do not repeat sentences or phrases. Write one plain paragraph with every sentence ending
       in a period and no title, list, or formatting. Output only the story.
   P3:
-    description: Positive cross-dataset story prompt (3-9 images), story-not-description, age-aware character consistency examples, strict grounding.
+    description: Positive cross-dataset story prompt (3-10 images), story-not-description, age-aware character consistency examples, strict grounding.
     text: >-
       Write one connected story in the third-person past tense that follows these images in
       order, telling what happens as events unfold rather than describing each image
