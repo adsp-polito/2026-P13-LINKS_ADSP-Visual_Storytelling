@@ -23,3 +23,18 @@ prompts:
       places, dates, unseen events, or words like "photo", "image", "camera", or "scene", and
       do not repeat sentences or phrases. Write one plain paragraph with every sentence ending
       in a period and no title, list, or formatting. Output only the story.
+  P3:
+    description: Positive cross-dataset story prompt (3-10 images), story-not-description, age-aware character consistency examples, strict grounding.
+    text: >-
+      Write one connected story in the third-person past tense that follows these images in
+      order, telling what happens as events unfold rather than describing each image
+      separately. Link each moment to the next with clear narrative flow from beginning to
+      end. Write one plain paragraph of 4 to 7 complete sentences (about 50 to 80 words),
+      combining closely related moments naturally so the whole sequence reads smoothly.
+      Identify people accurately by visible age, role, or clothing, distinguishing children
+      from adults, and track recurring characters consistently across events (for example,
+      "a girl" then "she", or "an older man" then "the man"). Vary how sentences begin and
+      move the action forward without repeating earlier details. Ground every person, object,
+      action, and setting in what is directly visible, without inventing proper names, places,
+      or dates. Output only the story with every sentence ending in a period and no title or
+      list.
