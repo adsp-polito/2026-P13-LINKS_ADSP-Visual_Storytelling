@@ -35,7 +35,7 @@ from p13.common.prompts import get_prompt
 from p13.common.schema import GeneratedStory, StoryRecord
 from p13.common.seed import set_seed
 from p13.common.subset import load_subset_records
-from p13.infer.model_loading import load_model
+from p13.infer.model_loading import LoadPlan, load_model, resolve_load_plan
 
 log = logging.getLogger(__name__)
 
@@ -89,12 +89,14 @@ def build_gen_kwargs(cfg: ExperimentConfig) -> dict[str, Any]:
     return kwargs
 
 
-def gen_config_dict(cfg: ExperimentConfig) -> dict[str, Any]:
+def gen_config_dict(cfg: ExperimentConfig, plan: LoadPlan) -> dict[str, Any]:
     """Build the ``gen_config`` metadata dictionary stored in each :class:`GeneratedStory`."""
     return {
         **build_gen_kwargs(cfg),
         "seed": cfg.experiment.seed,
         "max_image_side": cfg.data.max_image_side,
+        "dtype": plan.dtype,
+        "load_in_4bit": plan.load_in_4bit,
     }
 
 
@@ -249,6 +251,7 @@ def generate(
     *,
     loader: Callable[[ExperimentConfig], tuple[Any, Any]] = load_model,
     save_every: int = 10,
+    plan: LoadPlan | None = None,
 ) -> list[Path]:
     """Generate stories for every ``dataset x prompt`` in ``cfg``; return written file paths."""
     if cfg.generation.backend != "transformers":
@@ -261,7 +264,8 @@ def generate(
 
     set_seed(cfg.experiment.seed)
     gen_kwargs = build_gen_kwargs(cfg)
-    meta_gen_cfg = gen_config_dict(cfg)
+    load_plan = plan if plan is not None else resolve_load_plan(cfg)
+    meta_gen_cfg = gen_config_dict(cfg, load_plan)
     batch_size = max(1, cfg.generation.batch_size)
 
     model: Any = None
@@ -304,7 +308,10 @@ def generate(
                 continue
 
             if model is None:
-                model, processor = loader(cfg)
+                if loader is load_model:
+                    model, processor = load_model(cfg, plan=load_plan)
+                else:
+                    model, processor = loader(cfg)
                 eos_ids, pad_id = _stop_token_ids(model, processor)
 
             outputs: list[GeneratedStory] = list(existing)

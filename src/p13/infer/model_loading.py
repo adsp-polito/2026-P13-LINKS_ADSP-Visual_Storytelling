@@ -6,7 +6,8 @@ Two layers:
 
 * :func:`plan_load` is pure: config + hardware facts in, a :class:`LoadPlan` out. No torch,
   no downloads, so it runs in CPU-only CI and is easy to test.
-* :func:`load_model` reads the real hardware, builds the plan, and does the heavy loading.
+* :func:`resolve_load_plan` reads the real hardware via torch and builds the :class:`LoadPlan`.
+* :func:`load_model` does the heavy loading from a :class:`LoadPlan`.
 
 Hardware rules (see :func:`plan_load`):
 
@@ -90,19 +91,35 @@ def _has_native_bf16(torch_mod: Any) -> bool:
         return bool(torch_mod.cuda.is_bf16_supported())
 
 
-def load_model(cfg: ExperimentConfig, adapter: str | None = None) -> tuple[Any, Any]:
+def resolve_load_plan(cfg: ExperimentConfig, adapter: str | None = None) -> LoadPlan:
+    """Inspect runtime hardware and return the resolved :class:`LoadPlan`."""
+    try:
+        import torch
+    except ImportError:
+        return plan_load(cfg, adapter, cuda=False, mps=False, bf16_supported=False)
+
+    cuda = bool(torch.cuda.is_available())
+    mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+    mps = bool(mps_backend is not None and mps_backend.is_available())
+    bf16_supported = cuda and _has_native_bf16(torch)
+    return plan_load(cfg, adapter, cuda=cuda, mps=mps, bf16_supported=bf16_supported)
+
+
+def load_model(
+    cfg: ExperimentConfig,
+    adapter: str | None = None,
+    *,
+    plan: LoadPlan | None = None,
+) -> tuple[Any, Any]:
     """Return ``(model, processor)`` in eval mode. ``adapter`` overrides ``cfg.model.adapter``."""
+    if plan is not None and adapter is not None:
+        raise ValueError("pass either adapter or plan, not both")
+
     import torch
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
-    cuda = torch.cuda.is_available()
-    plan = plan_load(
-        cfg,
-        adapter,
-        cuda=cuda,
-        mps=torch.backends.mps.is_available(),
-        bf16_supported=cuda and _has_native_bf16(torch),
-    )
+    if plan is None:
+        plan = resolve_load_plan(cfg, adapter)
     log.info(
         "loading %s on %s (dtype=%s, 4bit=%s, adapter=%s)",
         plan.model_name,
@@ -148,6 +165,6 @@ def load_model(cfg: ExperimentConfig, adapter: str | None = None) -> tuple[Any, 
         model = PeftModel.from_pretrained(model, plan.adapter)
 
     model.eval()
-    if cuda:
+    if plan.device == "cuda" and torch.cuda.is_available():
         log.info("model loaded; GPU memory allocated: %.2f GB", torch.cuda.memory_allocated() / 1e9)
     return model, processor
