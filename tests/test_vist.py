@@ -16,9 +16,11 @@ from p13.data.vist import (
     RawStory,
     build_records,
     group_sis,
+    mark_bare_placeholders,
     per_photo_text,
     prepare,
     rewrite_placeholders,
+    rewrite_story_placeholders,
 )
 
 
@@ -35,6 +37,121 @@ def test_repeated_placeholder_uses_definite_article():
 
 def test_case_insensitive():
     assert rewrite_placeholders("[MALE] ran") == "a man ran"
+
+
+# ------------------------------------------- bare placeholders and story rewrite (real-like)
+
+
+def test_mark_bare_placeholders_without_the_word_in_original():
+    # test story 45534: each word of a name became one bare placeholder word
+    out, ok = mark_bare_placeholders(
+        "hosted at the parish church of location location and organization organization .",
+        "Hosted at The Parish Church of St. Andrew and St George.",
+    )
+    assert ok
+    assert out == (
+        "hosted at the parish church of [location] [location] and [organization] [organization] ."
+    )
+
+
+def test_mark_bare_placeholders_keeps_real_word():
+    # val 43701: "China is a unique location" -> only the first word hides a name
+    out, ok = mark_bare_placeholders(
+        "location is a unique location to visit .", "China is a unique location to visit."
+    )
+    assert (out, ok) == ("[location] is a unique location to visit .", True)
+    # test 47121: the second one hides "Salem"
+    out, ok = mark_bare_placeholders(
+        "this famous location in location .", "This famous location in Salem."
+    )
+    assert (out, ok) == ("this famous location in [location] .", True)
+
+
+def test_mark_bare_placeholders_leaves_text_alone_when_nothing_hidden():
+    text = "what a nice location ."
+    assert mark_bare_placeholders(text, "What a nice location.") == (text, True)
+    assert mark_bare_placeholders("no names here .", "No names here.") == (
+        "no names here .",
+        True,
+    )
+
+
+def test_mark_bare_placeholders_reports_disagreeing_line_up():
+    # more real words in original than in text: nothing is hidden
+    text = "location ."
+    assert mark_bare_placeholders(text, "Location, location!") == (text, True)
+    # word order swapped: the line-up keeps "a", so the real "location" looks hidden while
+    # the counts say 0 hidden words -> left unchanged and reported
+    assert mark_bare_placeholders("a location", "Location a") == ("a location", False)
+
+
+def test_group_sis_marks_bare_words_and_never_keeps_original_text():
+    ann = _sis("1", "p1", 0, "we went to location location .")
+    ann[0]["original_text"] = "We went to Washington DC."
+    (story,) = group_sis({"annotations": [ann]})
+    assert story.sentences == ["we went to [location] [location] ."]
+    assert "Washington" not in repr(story)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        # runs are one name; mixed genders = one person with the first word's gender
+        ("[male] [male] looks on .", "a man looks on ."),
+        ("[female] [male] is a choice .", "a woman is a choice ."),
+        ("from [male] [female] .", "from a man ."),
+        # place / organization runs merge only with their own type
+        (
+            "of [location] [location] and [organization] [organization] again .",
+            "of a place and an organization again .",
+        ),
+        ("for [organization] [location] [location] .", "for an organization a place ."),
+        # article fix after a determiner
+        ("a [organization] [organization] game .", "an organization game ."),
+        ("visit the [location] [location] .", "visit the place ."),
+        ("in the [male] potter section .", "in the man potter section ."),
+        # titles: the title's gender wins
+        ("even mr [male] came .", "even the man came ."),
+        ("teacher mrs. [male] .", "teacher the woman ."),
+        ("mrs. [male] [female] arrived .", "the woman arrived ."),
+        ("then dr. [male] spoke .", "then a doctor spoke ."),
+        # "miss" is a title, or a verb
+        ("sadly , miss [female] had trouble .", "sadly , the woman had trouble ."),
+        ("going to miss [female] 's for preschool .", "going to the woman 's for preschool ."),
+        ("i 'll miss [female] !", "i 'll miss a woman !"),
+        ("you could n't miss [female] .", "you could n't miss a woman ."),
+        # saints
+        ("it is st. [male] 's day .", "it is a saint 's day ."),
+        ("at the st. [male] 's day parade .", "at the saint 's day parade ."),
+        ("his st. [female] attire .", "his saint attire ."),
+        # relation and pet words keep the word, drop the placeholder
+        ("my friend [female] and i went .", "my friend and i went ."),
+        ("my friends [female] and [male] came .", "my friends a woman and a man came ."),
+        ("uncle [male] and aunt [female] came .", "uncle and aunt came ."),
+        ("our dog [male] was eager .", "our dog was eager ."),
+        # "named"
+        ("a dog named [male] ran .", "a dog ran ."),
+        ("i have a sister named [female] .", "i have a sister ."),
+        ("she was named [female] .", "she was named a woman ."),
+        ("the baby got named [male] .", "the baby got named a man ."),
+        # "little", also after a possessive or "the"
+        ("and little [female] was excited .", "and a little girl was excited ."),
+        ("my little [female] was excited .", "my little girl was excited ."),
+        ("the little [male] 's bicycle .", "the little boy 's bicycle ."),
+        # "baby" works like "little"
+        ("even baby [female] was excited .", "even a baby was excited ."),
+        ("my baby [male] slept .", "my baby slept ."),
+    ],
+)
+def test_rewrite_story_placeholders_rules(tokens, expected):
+    assert rewrite_story_placeholders(tokens) == expected
+
+
+def test_dropped_placeholder_is_not_a_first_mention():
+    out = rewrite_story_placeholders("my friend [male] came . later [male] left .")
+    assert out == "my friend came . later a man left ."
+    out = rewrite_story_placeholders("[male] came . later [male] left .")
+    assert out == "a man came . later the man left ."
 
 
 def _sis(story_id, photo_id, order, text, album_id="a1"):
