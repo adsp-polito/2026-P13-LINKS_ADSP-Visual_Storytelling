@@ -32,12 +32,28 @@ def test_dry_run_prints_resolved_config(capsys):
     "main,extra",
     [
         (cli.generate_main, ["--set", "generation.backend=vllm"]),
-        (cli.train_main, []),
     ],
-    ids=["generate-vllm", "train"],
+    ids=["generate-vllm"],
 )
 def test_stubs_exit_cleanly(main, extra):
     assert main(["--config", "configs/e0_zeroshot.yaml", *extra]) == 2
+
+
+def test_train_main_dispatches_to_sft_train(monkeypatch, tmp_path):
+    from p13.train import sft
+
+    seen: list[object] = []
+
+    def fake_train(cfg):
+        seen.append(cfg)
+        return tmp_path / "adapter"
+
+    monkeypatch.setattr(sft, "train", fake_train)
+    rc = cli.train_main(["--config", "configs/e1_lora_2b_6gb.yaml"])
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0].experiment.id == "E1"
+    assert seen[0].model.load_in_4bit is True
 
 
 def test_prepare_skips_unsupported_dataset_splits(monkeypatch, capsys):
