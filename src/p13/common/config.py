@@ -120,10 +120,12 @@ class TrainSection:
     train_subset: str | None = None
 
     def __post_init__(self) -> None:
-        if self.train_subset is not None and not SUBSET_TAG_RE.fullmatch(self.train_subset):
+        if self.train_subset is None:
+            return
+        if self.train_subset == "full" or not SUBSET_TAG_RE.fullmatch(self.train_subset):
             raise ConfigError(
-                f"train.train_subset: {self.train_subset!r} must be None, 'full', or a tag "
-                "of a-z and 0-9 that does not start with 0 (e.g. 5265, 1000)"
+                f"train.train_subset: {self.train_subset!r} must be a committed split tag "
+                "of a-z and 0-9 that does not start with 0 (e.g. 5265, 1000); 'full' is not allowed"
             )
 
 

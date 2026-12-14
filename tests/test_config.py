@@ -115,12 +115,12 @@ def test_prompts_text():
 def test_train_subset_validation_and_numeric_coercion():
     assert load_config("configs/e1_lora_2b_6gb.yaml").train.train_subset is None
 
-    for tag in ["full", "1000", "5265"]:
+    for tag in ["1000", "5265"]:
         cfg = load_config("configs/e1_lora_2b_6gb.yaml", [f"train.train_subset={tag}"])
         assert cfg.train.train_subset == tag
 
     assert parse_config_dict({"train": {"train_subset": 5265}}).train.train_subset == "5265"
 
-    for bad in ["0710", "../x", "BadTag"]:
+    for bad in ["full", "0710", "../x", "BadTag"]:
         with pytest.raises(ConfigError, match="train_subset"):
             load_config("configs/e1_lora_2b_6gb.yaml", [f"train.train_subset={bad}"])
