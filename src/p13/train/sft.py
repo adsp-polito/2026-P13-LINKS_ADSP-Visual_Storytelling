@@ -5,16 +5,22 @@ Owner: Behrad.
 Design highlights:
 
 * Pure helpers (:func:`load_train_records`, :func:`load_eval_records`,
-  :func:`build_train_messages`, :func:`assistant_header_ids`, :func:`find_assistant_start`,
-  :func:`mask_prompt_labels`, :func:`build_lora_kwargs`, :func:`build_training_args_kwargs`)
+  :func:`check_train_leakage`, :func:`verify_resume_config`, :func:`build_train_messages`,
+  :func:`assistant_header_ids`, :func:`find_assistant_start`, :func:`mask_prompt_labels`,
+  :func:`decode_batch_labels`, :func:`build_lora_kwargs`, :func:`build_training_args_kwargs`)
   have no ``torch`` dependency so they run in CPU-only CI.
-* :class:`VLMDataCollator` switches tokenizer padding to the right, masks prompt, image,
-  assistant-header, and padding tokens with ``-100`` so loss is computed only on the story,
-  and truncates safely without cutting visual tokens.
-* :func:`train` freezes the base model (and ``model.visual`` unless
-  ``cfg.lora.train_vision_tower`` is set), applies QLoRA or LoRA, trains via
-  ``transformers.Trainer``, saves the adapter and resolved config to ``cfg.run_dir``, and
-  optionally pushes privately to the Hugging Face Hub.
+* Training requires an explicit committed ``train.train_subset`` list (refusing ``None`` and
+  ``full``), blocks ``aesop`` (strictly unseen), blocks held-out test splits, and checks that
+  training IDs do not overlap train-time eval IDs or ``eval.calibration_subset``.
+* :class:`VLMDataCollator` temporarily uses right padding during collation (restoring the
+  processor's original ``padding_side`` afterwards), masks prompt, image, assistant-header,
+  and padding tokens with ``-100`` so loss is computed only on the story, truncates safely
+  without cutting visual tokens, and counts how many sequences hit ``max_seq_len``.
+* :func:`train` writes ``resolved_config.yaml`` before training starts (and refuses to resume
+  checkpoints written by a different config), keeps all adapter checkpoints under
+  ``cfg.run_dir / "checkpoints"``, loads the best checkpoint by ``eval_loss`` when eval and
+  save steps align, saves the adapter to ``cfg.run_dir / "adapter"``, and optionally pushes
+  privately to the Hugging Face Hub.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import re
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,7 +36,7 @@ from typing import Any
 import yaml
 from PIL import Image
 
-from p13.common.config import ExperimentConfig
+from p13.common.config import ExperimentConfig, parse_config_dict
 from p13.common.logging import init_wandb
 from p13.common.prompts import get_prompt
 from p13.common.schema import StoryRecord
@@ -43,9 +50,21 @@ log = logging.getLogger(__name__)
 IGNORE_INDEX = -100
 VISION_EXCLUDE_PATTERN = r".*visual.*"
 DEFAULT_VISION_TARGET_MODULES: tuple[str, ...] = ("qkv", "proj", "linear_fc1", "linear_fc2")
+_VISION_BATCH_KEYS = frozenset(
+    {"pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"}
+)
 
 
 # ---------------------------------------------------------------- data & leakage guards
+
+
+def _assert_trainable_dataset(dataset: str, *, purpose: str) -> None:
+    """Refuse datasets that are strictly held out from adaptation (AESOP)."""
+    if dataset == "aesop":
+        raise ValueError(
+            f"refusing to use aesop for {purpose}: AESOP is strictly unseen "
+            "(only aesop_train_dev200 is for GROOViST calibration and aesop_test_991 for test)"
+        )
 
 
 def _assert_not_final_split(
@@ -83,31 +102,94 @@ def _filter_by_subset(
     return [by_id[i] for i in want]
 
 
+def _calibration_keys(cfg: ExperimentConfig, dataset: str) -> tuple[str, set[tuple[str, str, str]]]:
+    """Return ``(subset_name, {(dataset, split, id), ...})`` for ``eval.calibration_subset``."""
+    name = cfg.eval.calibration_subset.get(dataset)
+    if name is None:
+        raise ValueError(f"eval.calibration_subset has no entry for {dataset}")
+    match = re.fullmatch(rf"{dataset}_(train|val|test)_\w+", name)
+    if match is None:
+        raise ValueError(
+            f"eval.calibration_subset.{dataset}={name!r}: expected {dataset}_<split>_<name>"
+        )
+    cal_split = match.group(1)
+    cal_path = Path(cfg.data.splits_dir) / f"{name}.txt"
+    if not cal_path.is_file():
+        raise FileNotFoundError(
+            f"{cal_path} not found: cannot verify training split is disjoint from "
+            f"eval.calibration_subset[{dataset!r}]={name!r}"
+        )
+    return name, {(dataset, cal_split, sid) for sid in read_ids(cal_path)}
+
+
+def check_train_leakage(
+    cfg: ExperimentConfig,
+    train_records: Sequence[StoryRecord],
+    eval_records: Sequence[StoryRecord] = (),
+) -> None:
+    """Fail if training records overlap ``eval_records`` or ``eval.calibration_subset``."""
+    train_keys = {(r.dataset, r.split, r.id) for r in train_records}
+
+    if eval_records:
+        eval_keys = {(r.dataset, r.split, r.id) for r in eval_records}
+        overlap = sorted(train_keys & eval_keys)
+        if overlap:
+            sample = overlap[0]
+            raise ValueError(
+                f"training records overlap train-time eval on {len(overlap)} story id(s) "
+                f"(e.g. {sample[0]}/{sample[1]} id={sample[2]!r})"
+            )
+
+    for ds in sorted({r.dataset for r in train_records}):
+        cal_name, cal_keys = _calibration_keys(cfg, ds)
+        cal_overlap = sorted(train_keys & cal_keys)
+        if cal_overlap:
+            sample = cal_overlap[0]
+            raise ValueError(
+                f"training records overlap eval.calibration_subset[{ds!r}]={cal_name!r} "
+                f"on {len(cal_overlap)} story id(s) (e.g. id={sample[2]!r})"
+            )
+
+
 def load_train_records(cfg: ExperimentConfig) -> list[StoryRecord]:
-    """Load training ``StoryRecord`` items from ``cfg.train.train_split``."""
+    """Load training ``StoryRecord`` items from ``cfg.train.train_split``.
+
+    Requires an explicit committed ``cfg.train.train_subset`` list (refusing ``None`` and
+    ``full``), refuses ``aesop`` and held-out test splits, and checks calibration overlap.
+    """
+    subset = cfg.train.train_subset
+    if not subset or subset == "full":
+        raise ValueError(
+            "train.train_subset is required for training (refusing None/'full' to prevent "
+            "leaking held-out dev/test stories); pass a committed split tag such as "
+            "--set train.train_subset=5265 or --set train.train_subset=1000"
+        )
+
     split = cfg.train.train_split
     records: list[StoryRecord] = []
     for ds in cfg.data.datasets:
+        _assert_trainable_dataset(ds, purpose="training")
         _assert_not_final_split(cfg, ds, split, purpose="training")
         split_records = read_split_records(cfg, ds, split)
-        records.extend(_filter_by_subset(cfg, ds, split, split_records, cfg.train.train_subset))
+        records.extend(_filter_by_subset(cfg, ds, split, split_records, subset))
     if not records:
         raise ValueError("no training records found")
+    check_train_leakage(cfg, records)
     return records
 
 
 def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
     """Load dev-time validation records from ``cfg.train.eval_split`` if available.
 
-    Blocks any Frozen Test split via :func:`_assert_not_final_split`. If the validation split
-    or subset file is missing on disk, logs a warning and returns ``[]`` so train-only smoke
-    runs still work.
+    Blocks ``aesop`` and any Frozen Test split. If the validation split or subset file is
+    missing on disk, logs a warning and returns ``[]`` so train-only smoke runs still work.
     """
     split = cfg.train.eval_split
     if cfg.train.eval_steps <= 0 or not split:
         return []
     records: list[StoryRecord] = []
     for ds in cfg.data.datasets:
+        _assert_trainable_dataset(ds, purpose="train-time evaluation")
         _assert_not_final_split(cfg, ds, split, purpose="train-time evaluation")
         try:
             split_records = read_split_records(cfg, ds, split)
@@ -206,6 +288,41 @@ def mask_prompt_labels(
     return [row[:cut_len] for row in labels], cut_len
 
 
+def decode_batch_labels(batch: dict[str, Any], processor: Any) -> list[tuple[str, str]]:
+    """Decode each batch row into ``(masked_prompt_prefix, supervised_target)`` strings.
+
+    Useful on a real GPU smoke test to confirm that unmasked labels decode to the exact
+    ``story + <|im_end|>`` target and the masked prefix matches generation's prompt.
+    """
+    tokenizer = getattr(processor, "tokenizer", processor)
+    raw_ids = batch["input_ids"]
+    raw_mask = batch["attention_mask"]
+    raw_labels = batch["labels"]
+    ids_rows = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+    mask_rows = raw_mask.tolist() if hasattr(raw_mask, "tolist") else list(raw_mask)
+    label_rows = raw_labels.tolist() if hasattr(raw_labels, "tolist") else list(raw_labels)
+
+    decoded: list[tuple[str, str]] = []
+    for row_ids, row_mask, row_labels in zip(ids_rows, mask_rows, label_rows, strict=True):
+        prefix_ids = [
+            int(tok)
+            for tok, m, lbl in zip(row_ids, row_mask, row_labels, strict=True)
+            if int(m) == 1 and int(lbl) == IGNORE_INDEX
+        ]
+        target_ids = [
+            int(lbl)
+            for m, lbl in zip(row_mask, row_labels, strict=True)
+            if int(m) == 1 and int(lbl) != IGNORE_INDEX
+        ]
+        decoded.append(
+            (
+                tokenizer.decode(prefix_ids, skip_special_tokens=False),
+                tokenizer.decode(target_ids, skip_special_tokens=False),
+            )
+        )
+    return decoded
+
+
 # ---------------------------------------------------------------- dataset & collator
 
 
@@ -232,7 +349,11 @@ def _open_rgb_images(paths: Sequence[str | Path]) -> list[Image.Image]:
 
 
 class VLMDataCollator:
-    """Collate ``StoryRecord`` batches for causal-LM training with assistant-only labels."""
+    """Collate ``StoryRecord`` batches for causal-LM training with assistant-only labels.
+
+    Temporarily sets ``processor.tokenizer.padding_side = "right"`` while tokenizing each
+    batch and restores the original ``padding_side`` immediately afterwards.
+    """
 
     def __init__(
         self,
@@ -244,14 +365,17 @@ class VLMDataCollator:
         self.processor = processor
         self.prompt_text = prompt_text
         self.max_seq_len = max_seq_len
-        tokenizer = getattr(processor, "tokenizer", None)
-        if tokenizer is not None:
-            tokenizer.padding_side = "right"
         self.header_ids = assistant_header_ids(processor)
+        self.n_sequences = 0
+        self.n_truncated = 0
 
     def __call__(self, records: Sequence[StoryRecord]) -> dict[str, Any]:
         full_texts: list[str] = []
         flat_images: list[Image.Image] = []
+        tokenizer = getattr(self.processor, "tokenizer", None)
+        orig_padding_side = getattr(tokenizer, "padding_side", None)
+        if tokenizer is not None:
+            tokenizer.padding_side = "right"
         try:
             for rec in records:
                 messages = build_train_messages(rec.images, self.prompt_text, rec.story)
@@ -270,6 +394,8 @@ class VLMDataCollator:
                 )
             )
         finally:
+            if tokenizer is not None and orig_padding_side is not None:
+                tokenizer.padding_side = orig_padding_side
             for im in flat_images:
                 im.close()
 
@@ -287,10 +413,18 @@ class VLMDataCollator:
             max_seq_len=self.max_seq_len,
         )
 
+        self.n_sequences += len(records)
+        if self.max_seq_len is not None:
+            self.n_truncated += sum(
+                1 for row_mask in mask_list if sum(int(m) for m in row_mask) > self.max_seq_len
+            )
+
         batch_size = len(records)
         orig_len = len(ids_list[0]) if ids_list else 0
         if cut_len < orig_len:
             for key, val in list(batch.items()):
+                if key in _VISION_BATCH_KEYS:
+                    continue
                 shape = getattr(val, "shape", None)
                 if shape == (batch_size, orig_len):
                     batch[key] = val[:, :cut_len]
@@ -304,7 +438,7 @@ class VLMDataCollator:
         return batch
 
 
-# ---------------------------------------------------------------- LoRA & Trainer config
+# ---------------------------------------------------------------- LoRA, resume & Trainer config
 
 
 def build_lora_kwargs(cfg: ExperimentConfig) -> dict[str, Any]:
@@ -367,7 +501,6 @@ def build_training_args_kwargs(
         kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
     if do_save:
         kwargs["save_steps"] = cfg.train.save_steps
-        kwargs["save_total_limit"] = 2
 
     if supported_params is None or "warmup_ratio" in supported_params:
         kwargs["warmup_ratio"] = cfg.train.warmup_ratio
@@ -383,7 +516,42 @@ def build_training_args_kwargs(
     if do_eval:
         kwargs["eval_steps"] = cfg.train.eval_steps
 
+    if do_eval and do_save:
+        if cfg.train.save_steps % cfg.train.eval_steps == 0:
+            kwargs["load_best_model_at_end"] = True
+            kwargs["metric_for_best_model"] = "eval_loss"
+            kwargs["greater_is_better"] = False
+        else:
+            log.warning(
+                "train.save_steps=%d is not a multiple of train.eval_steps=%d; "
+                "keeping all checkpoints with load_best_model_at_end=False",
+                cfg.train.save_steps,
+                cfg.train.eval_steps,
+            )
+
     return kwargs
+
+
+def verify_resume_config(cfg: ExperimentConfig, checkpoints_dir: Path, resolved_path: Path) -> bool:
+    """Return True if valid matching checkpoints exist to resume from; fail on mismatch."""
+    has_ckpt = checkpoints_dir.is_dir() and any(checkpoints_dir.glob("checkpoint-*"))
+    if not has_ckpt:
+        return False
+    if not resolved_path.is_file():
+        raise RuntimeError(
+            f"cannot resume {cfg.run_dir}: checkpoints exist in {checkpoints_dir} but "
+            f"{resolved_path} is missing; use a new experiment.name or delete {cfg.run_dir}"
+        )
+    raw = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"cannot resume {cfg.run_dir}: {resolved_path} is not a YAML mapping")
+    existing = parse_config_dict(raw).to_dict()
+    if existing != cfg.to_dict():
+        raise RuntimeError(
+            f"cannot resume {cfg.run_dir}: {resolved_path} does not match current config; "
+            f"use a new experiment.name or delete {cfg.run_dir}"
+        )
+    return True
 
 
 # ---------------------------------------------------------------- runtime training & saving
@@ -453,21 +621,32 @@ def train(
         raise ValueError(
             f"model.adapter={cfg.model.adapter!r} is set; clear it before starting SFT training"
         )
+    if cfg.hub.push_adapter and not cfg.hub.private:
+        raise ValueError("hub.private must be true when hub.push_adapter is enabled")
 
     set_seed(cfg.experiment.seed)
     load_plan = plan if plan is not None else resolve_load_plan(cfg)
     prompt_text = get_prompt(cfg.prompt.train_id, cfg.prompt.file)
+
+    checkpoints_dir = cfg.run_dir / "checkpoints"
+    adapter_dir = cfg.run_dir / "adapter"
+    resolved_path = cfg.run_dir / "resolved_config.yaml"
+    has_ckpt = verify_resume_config(cfg, checkpoints_dir, resolved_path)
+
     train_records = load_train_records(cfg)
     eval_records = load_eval_records(cfg)
+    check_train_leakage(cfg, train_records, eval_records)
 
     log.info(
-        "training records: %d (%s/%s); eval records: %d (%s/%s)",
+        "training records: %d (%s/%s/%s); eval records: %d (%s/%s/%s)",
         len(train_records),
         ",".join(cfg.data.datasets),
         cfg.train.train_split,
+        cfg.train.train_subset,
         len(eval_records),
         ",".join(cfg.data.datasets),
         cfg.train.eval_split,
+        cfg.data.subset,
     )
 
     if loader is load_model:
@@ -485,8 +664,8 @@ def train(
     train_ds = StoryDataset(train_records)
     eval_ds = StoryDataset(eval_records) if eval_records else None
 
-    checkpoints_dir = cfg.run_dir / "checkpoints"
-    adapter_dir = cfg.run_dir / "adapter"
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_path.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
 
     wandb_run = init_wandb(cfg, "train")
     try:
@@ -526,24 +705,31 @@ def train(
                 processing_class=processor,
             )
 
-        has_ckpt = checkpoints_dir.is_dir() and any(checkpoints_dir.glob("checkpoint-*"))
         trainer.train(resume_from_checkpoint=True if has_ckpt else None)
     finally:
         if wandb_run is not None:
             wandb_run.finish()
 
+    if collator.n_truncated:
+        log.warning(
+            "collated sequences hitting max_seq_len=%d: %d / %d",
+            cfg.train.max_seq_len,
+            collator.n_truncated,
+            collator.n_sequences,
+        )
+    else:
+        log.info(
+            "collated sequences hitting max_seq_len=%d: 0 / %d",
+            cfg.train.max_seq_len,
+            collator.n_sequences,
+        )
+
     adapter_dir.mkdir(parents=True, exist_ok=True)
     save_target = getattr(trainer, "model", None) or model
     save_target.save_pretrained(adapter_dir)
-
-    resolved_path = cfg.run_dir / "resolved_config.yaml"
-    resolved_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_path.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
     log.info("saved LoRA adapter to %s and resolved config to %s", adapter_dir, resolved_path)
 
     if cfg.hub.push_adapter:
-        if not cfg.hub.private:
-            raise ValueError("hub.private must be true when hub.push_adapter is enabled")
         assert cfg.hub.repo_id is not None
         hub_pusher(adapter_dir, cfg.hub.repo_id, private=True)
 

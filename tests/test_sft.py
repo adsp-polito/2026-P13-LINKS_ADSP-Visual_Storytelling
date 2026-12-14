@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from PIL import Image
 
 from p13.common.config import ExperimentConfig, load_config, parse_config_dict
@@ -25,11 +26,14 @@ from p13.train.sft import (
     build_lora_kwargs,
     build_train_messages,
     build_training_args_kwargs,
+    check_train_leakage,
+    decode_batch_labels,
     find_assistant_start,
     load_eval_records,
     load_train_records,
     mask_prompt_labels,
     train,
+    verify_resume_config,
 )
 
 
@@ -63,7 +67,7 @@ def _write_records(
         for sid in ids
     ]
     if use_sets_dir:
-        set_dir = root / "sets" / dataset / "set_01"
+        set_dir = root / "sets" / dataset / f"set_{split}"
         set_dir.mkdir(parents=True, exist_ok=True)
         write_jsonl(set_dir / "stories.jsonl", records)
     else:
@@ -99,6 +103,14 @@ def _make_cfg(root: Path, **overrides) -> ExperimentConfig:
             "eval_steps": 10,
             "save_steps": 10,
             "max_seq_len": 256,
+            "train_subset": "train2",
+        },
+        "eval": {
+            "calibration_subset": {
+                "vist": "vist_val_dev2",
+                "vwp": "vwp_train_dev2",
+                "aesop": "aesop_train_dev2",
+            }
         },
         "output": {"dir": str(root / "outputs")},
     }
@@ -137,12 +149,7 @@ class _FakeTrainTokenizer:
     def __init__(self):
         self.padding_side = "left"
         self._header = "<|im_start|>assistant\n"
-        self._vocab = {
-            "<|im_start|>": 10,
-            "assistant": 11,
-            "\n": 12,
-            "<|im_end|>": 13,
-        }
+        self._id_to_tok = {10: "<|im_start|>", 11: "assistant", 12: "\n", 13: "<|im_end|>"}
 
     def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
         assert not add_special_tokens
@@ -150,11 +157,15 @@ class _FakeTrainTokenizer:
             return [10, 11, 12]
         return [100 + (ord(ch) % 50) for ch in text]
 
+    def decode(self, ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        assert skip_special_tokens is False
+        return "".join(self._id_to_tok.get(i, f"<{i}>") for i in ids)
+
 
 class _FakeTrainProcessor:
     def __init__(self):
         self.tokenizer = _FakeTrainTokenizer()
-        self.calls: list[tuple[list[str], int]] = []
+        self.calls: list[tuple[list[str], int, str]] = []
 
     def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=False) -> str:
         assert not tokenize
@@ -171,8 +182,8 @@ class _FakeTrainProcessor:
 
     def __call__(self, *, text, images, padding=True, return_tensors="pt"):
         assert padding is True and return_tensors == "pt"
-        self.calls.append((list(text), len(images)))
-        # Ensure all images are still open inside processor()
+        assert self.tokenizer.padding_side == "right"
+        self.calls.append((list(text), len(images), self.tokenizer.padding_side))
         for im in images:
             im.load()
         seqs: list[list[int]] = []
@@ -216,8 +227,6 @@ def test_mask_prompt_labels_masks_prompt_header_and_right_pad():
     assert header == [10, 11, 12]
     assert find_assistant_start([5, 6, 10, 11, 12, 50, 51], header) == 5
 
-    # Row 0: 3 prompt tokens + 3 header tokens + 3 story/EOS tokens + 2 right-pad
-    # Row 1: 2 prompt tokens + 3 header tokens + 6 story/EOS tokens + 0 pad
     input_ids = [
         [91, 92, 93, 10, 11, 12, 201, 202, 13, 0, 0],
         [81, 82, 10, 11, 12, 301, 302, 303, 304, 305, 13],
@@ -231,23 +240,25 @@ def test_mask_prompt_labels_masks_prompt_header_and_right_pad():
     assert labels[0] == [IGNORE_INDEX] * 6 + [201, 202, 13, IGNORE_INDEX, IGNORE_INDEX]
     assert labels[1] == [IGNORE_INDEX] * 5 + [301, 302, 303, 304, 305, 13]
 
+    decoded = decode_batch_labels(
+        {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}, proc
+    )
+    assert decoded[0] == ("<91><92><93><|im_start|>assistant\n", "<201><202><|im_end|>")
+    assert decoded[1][1].endswith("<|im_end|>")
+
 
 def test_mask_prompt_labels_validation_and_safe_truncation():
     header = [10, 11, 12]
 
-    # Left-padding must be rejected.
     with pytest.raises(ValueError, match="right-padded"):
         mask_prompt_labels([[0, 10, 11, 12, 50]], [[0, 1, 1, 1, 1]], header)
 
-    # Missing header must be rejected.
     with pytest.raises(ValueError, match="assistant header"):
         mask_prompt_labels([[1, 2, 3, 4]], [[1, 1, 1, 1]], header)
 
-    # Empty assistant turn (nothing after header) must be rejected.
     with pytest.raises(ValueError, match="no assistant story tokens"):
         mask_prompt_labels([[1, 2, 10, 11, 12]], [[1, 1, 1, 1, 1]], header)
 
-    # Truncating inside the story tail succeeds cleanly.
     labels, cut_len = mask_prompt_labels(
         [[1, 2, 10, 11, 12, 201, 202, 203, 13]],
         [[1, 1, 1, 1, 1, 1, 1, 1, 1]],
@@ -257,7 +268,6 @@ def test_mask_prompt_labels_validation_and_safe_truncation():
     assert cut_len == 7
     assert labels == [[IGNORE_INDEX] * 5 + [201, 202]]
 
-    # Truncating before assistant tokens start (into prompt/images) must fail loudly.
     with pytest.raises(ValueError, match=r"exceed train\.max_seq_len=4"):
         mask_prompt_labels(
             [[1, 2, 10, 11, 12, 201, 13]],
@@ -267,25 +277,9 @@ def test_mask_prompt_labels_validation_and_safe_truncation():
         )
 
 
-def test_vlm_data_collator_sets_right_padding_closes_images_and_slices_seq_tensors(
+def test_vlm_data_collator_restores_padding_side_closes_images_and_counts_truncation(
     tmp_path, monkeypatch
 ):
-    opened: list[Image.Image] = []
-    real_open = Image.open
-
-    class _TrackedImage:
-        def __init__(self, im: Image.Image):
-            self._im = im
-            self.closed = False
-            opened.append(self)
-
-        def __enter__(self):
-            return self._im
-
-        def __exit__(self, *args):
-            self._im.close()
-
-    # Track the converted RGB copies returned by _open_rgb_images via PIL.Image.Image.close.
     closed_count = 0
     real_convert = Image.Image.convert
 
@@ -302,16 +296,22 @@ def test_vlm_data_collator_sets_right_padding_closes_images_and_slices_seq_tenso
         return out
 
     monkeypatch.setattr(Image.Image, "convert", tracked_convert)
-    _ = (opened, real_open)
 
     records = _write_records(tmp_path, "vist", "train", ["s1", "s2"])
     proc = _FakeTrainProcessor()
+    assert proc.tokenizer.padding_side == "left"
     collator = VLMDataCollator(proc, "Write a grounded story.", max_seq_len=14)
-    assert proc.tokenizer.padding_side == "right"
+    # Init does not mutate processor padding_side permanently.
+    assert proc.tokenizer.padding_side == "left"
 
     batch = collator(records)
     assert len(proc.calls) == 1
+    assert proc.calls[0][2] == "right"
+    # Padding side is restored to original ("left") after collation.
+    assert proc.tokenizer.padding_side == "left"
     assert closed_count == 6
+    assert collator.n_sequences == 2
+    assert collator.n_truncated == 2
     assert batch["input_ids"].shape == (2, 14)
     assert batch["attention_mask"].shape == (2, 14)
     assert batch["mm_token_type_ids"].shape == (2, 14)
@@ -360,7 +360,6 @@ def test_apply_lora_on_tiny_qwen3vl_freezes_vision_and_keeps_fp32_on_fp16(tmp_pa
         },
     )
 
-    # 1) Default: freeze vision tower; T4 float16 base keeps trainable LoRA weights in float32.
     cfg = _make_cfg(tmp_path, model={"dtype": "bfloat16", "load_in_4bit": False})
     t4_plan = plan_load(cfg, cuda=True, bf16_supported=False)
     assert t4_plan.dtype == "float16"
@@ -373,7 +372,6 @@ def test_apply_lora_on_tiny_qwen3vl_freezes_vision_and_keeps_fp32_on_fp16(tmp_pa
     assert all("visual" not in n for n in trainable_names)
     assert all(p.dtype == torch.float32 for p in peft_model.parameters() if p.requires_grad)
 
-    # 2) Opt-in vision tower training: visual LoRA modules become trainable.
     cfg_vis = _make_cfg(tmp_path, lora={"train_vision_tower": True})
     vis_plan = plan_load(cfg_vis, cuda=True, bf16_supported=True)
     vis_model = _apply_lora(
@@ -383,10 +381,10 @@ def test_apply_lora_on_tiny_qwen3vl_freezes_vision_and_keeps_fp32_on_fp16(tmp_pa
     assert any("visual" in n for n in vis_trainable)
 
 
-def test_build_training_args_kwargs_hardware_and_transformers_versions(tmp_path):
+def test_build_training_args_kwargs_checkpoints_best_model_and_versions(tmp_path, caplog):
     out = tmp_path / "checkpoints"
 
-    # L4 bf16, transformers 5.x signature (no warmup_ratio, has eval_strategy)
+    # L4 bf16, aligned eval/save steps: keep all checkpoints + load best by eval_loss.
     cfg_l4 = _make_cfg(tmp_path, model={"dtype": "bfloat16", "load_in_4bit": False})
     plan_l4 = plan_load(cfg_l4, cuda=True, bf16_supported=True)
     kw_l4 = build_training_args_kwargs(
@@ -397,11 +395,22 @@ def test_build_training_args_kwargs_hardware_and_transformers_versions(tmp_path)
         supported_params={"eval_strategy", "warmup_steps"},
     )
     assert (kw_l4["bf16"], kw_l4["fp16"], kw_l4["optim"]) == (True, False, "adamw_torch")
+    assert "save_total_limit" not in kw_l4
+    assert kw_l4["load_best_model_at_end"] is True
+    assert kw_l4["metric_for_best_model"] == "eval_loss"
+    assert kw_l4["greater_is_better"] is False
     assert kw_l4["eval_strategy"] == "steps" and kw_l4["eval_steps"] == 10
     assert kw_l4["warmup_steps"] == cfg_l4.train.warmup_ratio
     assert "warmup_ratio" not in kw_l4
 
-    # T4 fp16 + 4-bit QLoRA, transformers 4.x signature (warmup_ratio + evaluation_strategy)
+    # Misaligned save_steps/eval_steps warns and skips load_best_model_at_end cleanly.
+    cfg_mis = _make_cfg(tmp_path, train={"eval_steps": 15, "save_steps": 20})
+    with caplog.at_level(logging.WARNING):
+        kw_mis = build_training_args_kwargs(cfg_mis, plan_l4, output_dir=out, has_eval=True)
+    assert "load_best_model_at_end" not in kw_mis
+    assert "not a multiple" in caplog.text
+
+    # T4 fp16 + 4-bit QLoRA, transformers 4.x signature (warmup_ratio + evaluation_strategy).
     cfg_t4 = _make_cfg(tmp_path, model={"dtype": "bfloat16", "load_in_4bit": True})
     plan_t4 = plan_load(cfg_t4, cuda=True, bf16_supported=False)
     kw_t4 = build_training_args_kwargs(
@@ -414,9 +423,10 @@ def test_build_training_args_kwargs_hardware_and_transformers_versions(tmp_path)
     assert (kw_t4["bf16"], kw_t4["fp16"], kw_t4["optim"]) == (False, True, "paged_adamw_8bit")
     assert kw_t4["evaluation_strategy"] == "no"
     assert kw_t4["warmup_ratio"] == cfg_t4.train.warmup_ratio
+    assert "load_best_model_at_end" not in kw_t4
     assert "eval_steps" not in kw_t4
 
-    # CPU fallback: no bf16/fp16, no pin_memory
+    # CPU fallback: no bf16/fp16, no pin_memory.
     plan_cpu = plan_load(cfg_t4, cuda=False)
     kw_cpu = build_training_args_kwargs(cfg_t4, plan_cpu, output_dir=out, has_eval=False)
     assert (kw_cpu["bf16"], kw_cpu["fp16"], kw_cpu["dataloader_pin_memory"]) == (
@@ -429,27 +439,32 @@ def test_build_training_args_kwargs_hardware_and_transformers_versions(tmp_path)
 # ---------------------------------------------------------------- data loading & leakage guards
 
 
-def test_load_train_and_eval_records_subsets_sets_dir_and_guards(tmp_path, caplog):
+def test_load_train_and_eval_records_guards_and_overlap_checks(tmp_path, caplog):
     _write_records(tmp_path, "vist", "train", ["t1", "t2", "t3"])
     _write_records(tmp_path, "vist", "val", ["v1", "v2", "v3"])
-    write_ids(tmp_path / "splits" / "vist_train_2.txt", ["t3", "t1"])
+    write_ids(tmp_path / "splits" / "vist_train_train2.txt", ["t3", "t1"])
     write_ids(tmp_path / "splits" / "vist_val_dev2.txt", ["v2", "v1"])
 
-    # data.subset="dev2" must NOT filter train when train.train_subset is None.
     cfg = _make_cfg(tmp_path)
-    assert [r.id for r in load_train_records(cfg)] == ["t1", "t2", "t3"]
+    assert [r.id for r in load_train_records(cfg)] == ["t3", "t1"]
     assert [r.id for r in load_eval_records(cfg)] == ["v2", "v1"]
 
-    # train.train_subset filters train split cleanly.
-    cfg_sub = _make_cfg(tmp_path, train={"train_subset": "2"})
-    assert [r.id for r in load_train_records(cfg_sub)] == ["t3", "t1"]
+    # Refuses train_subset=None.
+    with pytest.raises(ValueError, match=r"train\.train_subset is required"):
+        load_train_records(_make_cfg(tmp_path, train={"train_subset": None}))
+
+    # Refuses AESOP for both training and train-time evaluation.
+    with pytest.raises(ValueError, match="aesop"):
+        load_train_records(_make_cfg(tmp_path, data={"datasets": ["aesop"]}))
+    with pytest.raises(ValueError, match="aesop"):
+        load_eval_records(_make_cfg(tmp_path, data={"datasets": ["aesop"]}))
 
     # Works with data.sets_dir too.
-    _write_records(tmp_path, "vist", "train", ["s10", "s11"], use_sets_dir=True)
+    _write_records(tmp_path, "vist", "train", ["t1", "t3"], use_sets_dir=True)
     cfg_sets = _make_cfg(tmp_path, data={"sets_dir": str(tmp_path / "sets")})
-    assert [r.id for r in load_train_records(cfg_sets)] == ["s10", "s11"]
+    assert [r.id for r in load_train_records(cfg_sets)] == ["t3", "t1"]
 
-    # Frozen Test guard blocks vist/test and vwp/val for both training and train-time eval.
+    # Refuses held-out test splits (vist/test and vwp/val).
     with pytest.raises(ValueError, match="held-out test split"):
         load_train_records(_make_cfg(tmp_path, train={"train_split": "test"}))
     with pytest.raises(ValueError, match="held-out test split"):
@@ -461,6 +476,40 @@ def test_load_train_and_eval_records_subsets_sets_dir_and_guards(tmp_path, caplo
             _make_cfg(tmp_path, data={"datasets": ["vwp"]}, train={"eval_split": "val"})
         )
 
+    # Hard check: VWP training subset must not overlap eval.calibration_subset (vwp_train_dev2).
+    _write_records(tmp_path, "vwp", "train", ["w1", "w2", "w3", "w4"])
+    write_ids(tmp_path / "splits" / "vwp_train_dev2.txt", ["w1", "w2"])
+    write_ids(tmp_path / "splits" / "vwp_train_good2.txt", ["w3", "w4"])
+    write_ids(tmp_path / "splits" / "vwp_train_bad2.txt", ["w2", "w3"])
+
+    cfg_vwp_ok = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vwp"]},
+        train={"train_subset": "good2", "eval_split": "train"},
+    )
+    vwp_train = load_train_records(cfg_vwp_ok)
+    vwp_eval = load_eval_records(cfg_vwp_ok)
+    assert [r.id for r in vwp_train] == ["w3", "w4"]
+    assert [r.id for r in vwp_eval] == ["w1", "w2"]
+    check_train_leakage(cfg_vwp_ok, vwp_train, vwp_eval)
+
+    cfg_vwp_bad = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vwp"]},
+        train={"train_subset": "bad2", "eval_split": "train"},
+    )
+    with pytest.raises(ValueError, match="calibration_subset"):
+        load_train_records(cfg_vwp_bad)
+
+    # Hard check: direct overlap between train and eval records fails even if calibration differs.
+    with pytest.raises(ValueError, match="overlap train-time eval"):
+        check_train_leakage(cfg_vwp_ok, vwp_train, [vwp_train[0]])
+
+    # Missing calibration file fails loudly instead of silently bypassing the guard.
+    (tmp_path / "splits" / "vwp_train_dev2.txt").unlink()
+    with pytest.raises(FileNotFoundError, match="vwp_train_dev2"):
+        load_train_records(cfg_vwp_ok)
+
     # Missing eval split warns and returns [] instead of crashing.
     (tmp_path / "processed" / "vist_val.jsonl").unlink()
     with caplog.at_level(logging.WARNING):
@@ -471,18 +520,56 @@ def test_load_train_and_eval_records_subsets_sets_dir_and_guards(tmp_path, caplo
     assert load_eval_records(_make_cfg(tmp_path, train={"eval_steps": 0})) == []
 
 
-# ---------------------------------------------------------------- end-to-end train() with fakes
+# ---------------------------------------------------------------- resume & end-to-end train()
 
 
-def test_train_end_to_end_with_fakes_saves_adapter_config_resumes_and_pushes(tmp_path):
+def test_verify_resume_config_guards(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    ckpt_dir = cfg.run_dir / "checkpoints"
+    resolved = cfg.run_dir / "resolved_config.yaml"
+
+    assert verify_resume_config(cfg, ckpt_dir, resolved) is False
+
+    # Checkpoint without resolved_config.yaml must be refused.
+    (ckpt_dir / "checkpoint-10").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="missing"):
+        verify_resume_config(cfg, ckpt_dir, resolved)
+
+    # Matching config allows resume.
+    resolved.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
+    assert verify_resume_config(cfg, ckpt_dir, resolved) is True
+
+    # Changed config (e.g. learning rate) must refuse resume.
+    cfg_other = _make_cfg(tmp_path, train={"learning_rate": 1e-4})
+    with pytest.raises(RuntimeError, match="does not match current config"):
+        verify_resume_config(cfg_other, ckpt_dir, resolved)
+
+
+def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path):
     _write_records(tmp_path, "vist", "train", ["t1", "t2"])
     _write_records(tmp_path, "vist", "val", ["v1", "v2"])
+    write_ids(tmp_path / "splits" / "vist_train_train2.txt", ["t1", "t2"])
     write_ids(tmp_path / "splits" / "vist_val_dev2.txt", ["v1", "v2"])
     cfg = _make_cfg(tmp_path)
 
-    # Rejects pre-set model.adapter.
+    loader_calls = 0
+
+    def fail_if_loaded(_cfg):
+        nonlocal loader_calls
+        loader_calls += 1
+        raise AssertionError("loader should not be called on pre-flight failure")
+
+    # Pre-flight checks fail before loading model weights.
     with pytest.raises(ValueError, match=r"model\.adapter"):
-        train(_make_cfg(tmp_path, model={"adapter": "some/adapter"}))
+        train(_make_cfg(tmp_path, model={"adapter": "some/adapter"}), loader=fail_if_loaded)
+
+    cfg_public = _make_cfg(
+        tmp_path,
+        hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": False},
+    )
+    with pytest.raises(ValueError, match=r"hub\.private"):
+        train(cfg_public, loader=fail_if_loaded)
+    assert loader_calls == 0
 
     class _FakeModel:
         def __init__(self):
@@ -515,9 +602,12 @@ def test_train_end_to_end_with_fakes_saves_adapter_config_resumes_and_pushes(tmp
             self.data_collator = data_collator
             self.processing_class = processing_class
             self.resume_arg = "unset"
+            self.config_existed_before_train = False
 
         def train(self, resume_from_checkpoint=None):
             self.resume_arg = resume_from_checkpoint
+            # resolved_config.yaml must already exist before training starts.
+            self.config_existed_before_train = (cfg.run_dir / "resolved_config.yaml").is_file()
             batch = self.data_collator([self.train_dataset[0], self.train_dataset[1]])
             assert "labels" in batch
 
@@ -552,17 +642,35 @@ def test_train_end_to_end_with_fakes_saves_adapter_config_resumes_and_pushes(tmp
     assert fake_model.config.use_cache is False
     assert len(peft_calls) == 1
     assert created_trainers[0].resume_arg is None
+    assert created_trainers[0].config_existed_before_train is True
     assert created_trainers[0].eval_dataset is not None
+    assert fake_proc.tokenizer.padding_side == "left"
     assert pushed == []
 
-    # Saved resolved_config.yaml loads cleanly back through ExperimentConfig.
     reloaded = load_config(cfg.run_dir / "resolved_config.yaml")
     assert reloaded.experiment.name == "test_sft"
 
-    # When checkpoint-* exists and hub push is enabled, train resumes and pushes privately.
+    # Existing checkpoint with DIFFERENT config must refuse to resume before loading model.
     (cfg.run_dir / "checkpoints" / "checkpoint-10").mkdir(parents=True)
+    cfg_diff = _make_cfg(tmp_path, train={"learning_rate": 5e-5})
+    with pytest.raises(RuntimeError, match="does not match current config"):
+        train(cfg_diff, loader=fail_if_loaded)
+
+    # Matching config with checkpoint-* resumes cleanly.
+    train(
+        cfg,
+        loader=lambda c: (fake_model, fake_proc),
+        peft_builder=_peft_builder,
+        trainer_factory=_trainer_factory,
+        hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
+        plan=plan_load(cfg, cuda=True, bf16_supported=True),
+    )
+    assert created_trainers[1].resume_arg is True
+
+    # Fresh run with hub push enabled pushes privately.
     cfg_push = _make_cfg(
         tmp_path,
+        experiment={"id": "E1", "name": "test_push", "seed": 42},
         hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": True},
     )
     train(
@@ -573,19 +681,4 @@ def test_train_end_to_end_with_fakes_saves_adapter_config_resumes_and_pushes(tmp
         hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
         plan=plan_load(cfg_push, cuda=True, bf16_supported=True),
     )
-    assert created_trainers[1].resume_arg is True
     assert pushed == [(cfg_push.run_dir / "adapter", "adsp-polito/e1-test", True)]
-
-    # hub.private=false must be rejected.
-    cfg_public = _make_cfg(
-        tmp_path,
-        hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": False},
-    )
-    with pytest.raises(ValueError, match=r"hub\.private"):
-        train(
-            cfg_public,
-            loader=lambda c: (fake_model, fake_proc),
-            peft_builder=_peft_builder,
-            trainer_factory=_trainer_factory,
-            plan=plan_load(cfg_public, cuda=True, bf16_supported=True),
-        )
