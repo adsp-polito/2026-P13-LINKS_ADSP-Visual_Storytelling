@@ -117,6 +117,14 @@ class TrainSection:
     save_steps: int = 200
     train_split: str = "train"
     eval_split: str = "val"
+    train_subset: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.train_subset is not None and not SUBSET_TAG_RE.fullmatch(self.train_subset):
+            raise ConfigError(
+                f"train.train_subset: {self.train_subset!r} must be None, 'full', or a tag "
+                "of a-z and 0-9 that does not start with 0 (e.g. 5265, 1000)"
+            )
 
 
 @dataclass
@@ -311,13 +319,13 @@ def _apply_override(raw: dict[str, Any], override: str) -> None:
             raise ConfigError(f"cannot override {key}: {p} is not a section")
     parsed = yaml.safe_load(value)
     if (
-        key.strip() == "data.subset"
+        key.strip() in {"data.subset", "train.train_subset"}
         and isinstance(parsed, int)
         and not isinstance(parsed, bool)
         and str(parsed) != value.strip()
     ):
         raise ConfigError(
-            f"data.subset: YAML reads {value.strip()!r} as the number {parsed}; "
+            f"{key.strip()}: YAML reads {value.strip()!r} as the number {parsed}; "
             "write the tag without a leading 0 (e.g. dev200, 1010)"
         )
     node[parts[-1]] = parsed
@@ -345,7 +353,10 @@ def _build(cls: type, data: Any, where: str) -> Any:
     for name, value in data.items():
         tp = hints[name]
         sub = f"{where}:{name}"
-        if cls is DataSection and name == "subset" and type(value) is int:  # not bool
+        if (
+            (cls is DataSection and name == "subset")
+            or (cls is TrainSection and name == "train_subset")
+        ) and type(value) is int:  # not bool
             value = str(value)  # YAML reads subset: 1010 as the int 1010
         kwargs[name] = (
             _build(tp, value, sub) if dataclasses.is_dataclass(tp) else _coerce(tp, value, sub)
