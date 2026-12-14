@@ -19,6 +19,7 @@ from p13.data.vist import (
     mark_bare_placeholders,
     per_photo_text,
     prepare,
+    repair_mojibake,
     rewrite_placeholders,
     rewrite_story_placeholders,
 )
@@ -83,6 +84,40 @@ def test_mark_bare_placeholders_reports_disagreeing_line_up():
     # word order swapped: the line-up keeps "a", so the real "location" looks hidden while
     # the counts say 0 hidden words -> left unchanged and reported
     assert mark_bare_placeholders("a location", "Location a") == ("a location", False)
+
+
+def _broken(text: str, times: int) -> str:
+    for _ in range(times):
+        text = text.encode("utf-8").decode("cp1252")
+    return text
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("good", "expected"),
+    [
+        ("the deer head d\u00e9cor was fitting .", "the deer head d\u00e9cor was fitting ."),
+        ("the bees don\u2019t pay us any mind .", "the bees don't pay us any mind ."),
+        ("he thought\u2026 as they drove away .", "he thought... as they drove away ."),
+    ],
+)
+def test_repair_mojibake(good, expected, times):
+    broken = _broken(good, times)
+    assert broken != good
+    assert repair_mojibake(broken) == expected
+
+
+def test_repair_mojibake_keeps_good_text():
+    for text in ("plain text , does n't change .", "a caf\u00e9 in the ch\u00e2teau ."):
+        assert repair_mojibake(text) == text
+
+
+def test_group_sis_repairs_text_and_warns_about_lost_characters(caplog):
+    good = _sis("1", "p1", 0, _broken("the caf\u00e9 .", 3))
+    lost = _sis("2", "p2", 0, _broken("pie \u00e0 la mode .", 3).replace("\u00a0", ""))
+    stories = group_sis({"annotations": [good, lost]})
+    assert stories[0].sentences == ["the caf\u00e9 ."]
+    assert "still broken in stories ['2']" in caplog.text
 
 
 def test_group_sis_marks_bare_words_and_never_keeps_original_text():

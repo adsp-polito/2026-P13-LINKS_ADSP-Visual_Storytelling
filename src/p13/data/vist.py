@@ -10,8 +10,9 @@ Expected raw layout (see ``data/README.md``)::
 Pipeline for :func:`prepare`:
 
 1. Group SIS annotations by ``story_id``; order photos by ``worker_arranged_photo_order``.
-   Every story must come from one ``album_id`` (else ``ValueError``). Bare placeholders get
-   their brackets here (see "Placeholders" below).
+   Every story must come from one ``album_id`` (else ``ValueError``). Broken characters are
+   repaired (:func:`repair_mojibake`) and bare placeholders get their brackets here (see
+   "Placeholders" below).
 2. Drop a whole sequence if any image is missing or broken (``images.is_valid_image``).
 3. Resize images to long side ≤ ``cfg.data.max_image_side`` (``images.resize_long_side``)
    into ``data/images/vist/<split>/``.
@@ -104,6 +105,33 @@ def rewrite_placeholders(text: str) -> str:
         return phrase
 
     return _PLACEHOLDER_RE.sub(sub, text)
+
+
+# Typographic characters that only appear after the repair -> the plain ones VIST uses.
+_PLAIN_PUNCTUATION = str.maketrans({"\u2018": "'", "\u2019": "'", "\u2026": "..."})
+# Upper-case letters that start a broken sequence; they never occur in repaired (lower-case) text.
+_STILL_BROKEN_RE = re.compile("[\u00c2\u00c3]")
+
+
+def repair_mojibake(text: str) -> str:
+    """Undo UTF-8 text that was read as cp1252, up to three times in a row in the VIST files.
+
+    Repeats "encode as cp1252, decode as UTF-8" until it fails, so "caf\u00e9" comes back with
+    its accent; then curly apostrophes and the one-character ellipsis become plain ASCII. ASCII
+    text is returned as it is. A sentence that lost a character in the source (train 6890) stays
+    partly broken; :func:`group_sis` counts those.
+    """
+    if text.isascii():
+        return text
+    while True:
+        try:
+            repaired = text.encode("cp1252").decode("utf-8")
+        except UnicodeError:
+            break
+        if repaired == text:
+            break
+        text = repaired
+    return text.translate(_PLAIN_PUNCTUATION)
 
 
 # In SIS ``text`` VIST hid every word of a place or organization name as a BARE word
@@ -292,17 +320,22 @@ def group_sis(sis: dict) -> list[RawStory]:
     photos inside a story are sorted by ``worker_arranged_photo_order``. Raises
     ``ValueError`` if an annotation has no ``album_id`` or the annotations of one story
     name more than one ``album_id`` (0 such cases in the real train/val/test files).
-    Sentences with an ``original_text`` go through :func:`mark_bare_placeholders`.
+    Every sentence goes through :func:`repair_mojibake`, and then through
+    :func:`mark_bare_placeholders` if it has an ``original_text``.
     """
     by_story: dict[str, list[dict]] = defaultdict(list)
     for ann in _flatten(sis["annotations"]):
         by_story[str(ann["story_id"])].append(ann)
 
-    n_marked = n_unaligned = 0
+    n_marked = n_unaligned = n_repaired = 0
+    still_broken: list[str] = []
 
     def sentence(ann: dict) -> str:
-        nonlocal n_marked, n_unaligned
-        text = ann[TEXT_FIELD].strip()
+        nonlocal n_marked, n_unaligned, n_repaired
+        text = repair_mojibake(ann[TEXT_FIELD].strip())
+        n_repaired += text != ann[TEXT_FIELD].strip()
+        if _STILL_BROKEN_RE.search(text):
+            still_broken.append(str(ann["story_id"]))
         original = ann.get("original_text")
         if not original:
             return text
@@ -334,6 +367,9 @@ def group_sis(sis: dict) -> list[RawStory]:
         n_marked,
         n_unaligned,
     )
+    log.info("VIST SIS: broken characters repaired in %d sentences", n_repaired)
+    if still_broken:
+        log.warning("VIST SIS: characters still broken in stories %s", still_broken)
     return stories
 
 

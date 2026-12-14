@@ -38,6 +38,9 @@ SIS = stories of images in sequence (our training target).
   as BARE `location` / `organization` words ("Minute Maid Park" -> `location location
   location`). `original_text` is read only to find which bare words hide a name (a real
   "location" stays); it is never written to the JSONL.
+- Broken characters (UTF-8 read as cp1252, up to three times) are repaired: "café" gets its
+  accent back, curly apostrophes become `'` (4 val, 9 test, 77 train sentences). One train
+  story stays partly broken (6890, a character is lost in the source).
 - A run of placeholders is one name and becomes one phrase: "a man", "a woman", "a place",
   "an organization", then "the …". Titles and nearby words pick the phrase: "mrs. Gregg" ->
   "the woman", "Dr. X" -> "a doctor", "St. Patrick's Day" -> "a saint's day", "my friend
