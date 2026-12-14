@@ -176,9 +176,10 @@ def mark_bare_placeholders(text: str, original: str) -> tuple[str, bool]:
 # removed, so "mr" and "mr." are the same). Edit here if the team decides otherwise.
 _PERSON_NOUN = {"[male]": "man", "[female]": "woman"}
 _OTHER_NOUN = {"[location]": "place", "[organization]": "organization"}
+# Not "that": before a name it joins two clauses ("i heard that [male] won" -> "that a man won").
 _DETERMINERS = frozenset(
     {
-        *("a", "an", "the", "this", "that", "these", "those", "some"),
+        *("a", "an", "the", "this", "these", "those", "some"),
         *("my", "our", "your", "his", "her", "their", "its"),
     }
 )

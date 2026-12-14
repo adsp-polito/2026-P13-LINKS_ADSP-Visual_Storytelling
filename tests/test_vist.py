@@ -145,6 +145,10 @@ def test_group_sis_marks_bare_words_and_never_keeps_original_text():
         ("a [organization] [organization] game .", "an organization game ."),
         ("visit the [location] [location] .", "visit the place ."),
         ("in the [male] potter section .", "in the man potter section ."),
+        ("we visited this [organization] temple .", "we visited this organization temple ."),
+        # "that" joins two clauses, so the noun keeps its article
+        ("i heard that [male] was loved .", "i heard that a man was loved ."),
+        ("[male] ran . after that [male] slept .", "a man ran . after that the man slept ."),
         # titles: the title's gender wins
         ("even mr [male] came .", "even the man came ."),
         ("teacher mrs. [male] .", "teacher the woman ."),
