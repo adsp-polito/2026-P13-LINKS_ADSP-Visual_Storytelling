@@ -67,6 +67,13 @@ def test_quotas_keep_the_total_with_many_tiny_types():
     assert min(q.values()) == 1
 
 
+def test_quotas_give_a_raised_tiny_type_no_second_story():
+    # Exact shares 24.4, 24.4, 24.4, 26.0, 0.8. "tiny" is raised to 1, so the one story left
+    # goes to "a" (largest rest, first name), not to "tiny" as before (Behrad's repro).
+    q = cv.quotas({"a": 244, "b": 244, "c": 244, "d": 260, "tiny": 8}, 100)
+    assert q == {"a": 25, "b": 24, "c": 24, "d": 26, "tiny": 1}
+
+
 def test_quotas_need_one_story_per_type():
     with pytest.raises(ValueError, match="not enough"):
         cv.quotas({"a": 1, "b": 1}, 1)
@@ -100,6 +107,7 @@ def test_unusable_stories_are_skipped():
     _album(sis, "902", "beach", "o3", photos=["a", "b", "c", "d", "d"])
     _album(sis, "903", "beach", "eval_owner")
     _album(sis, "904", "beach", "o4", photos=["e0", "x1", "x2", "x3", "x4"])
+    _album(sis, "905", "beach", "o6", photos=["f0", "f1", "f2", "f3", "f4", "f4"])
     _album(sis, "689", "beach", "o5", stories=1)  # story 6890
     evals = _empty()
     _album(evals, "1", "beach", "eval_owner", photos=["e0", "e1", "e2", "e3", "e4"])
@@ -107,7 +115,7 @@ def test_unusable_stories_are_skipped():
     assert skipped == {
         "video frame": 2,
         "all rights reserved": 2,
-        "not five different photos": 2,
+        "not five different photos": 4,
         "photographer in val/test": 2,
         "album or photo in val/test": 2,
         "broken or empty text": 1,
@@ -160,3 +168,7 @@ def test_committed_list_is_complete():
     assert len({r[1] for r in main}) == 69
     assert len({r[0] for r in rows}) == len(rows)
     assert {r[2] for r in rows} == {"main", "reserve"}
+    ids = {r[0] for r in rows}
+    for name in ("vist_val_dev200.txt", "vist_test_1010.txt"):
+        with open(f"data/splits/{name}", encoding="utf-8") as f:
+            assert not ids & {line.strip() for line in f}, name

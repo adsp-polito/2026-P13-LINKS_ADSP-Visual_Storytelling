@@ -66,7 +66,8 @@ def quotas(sizes: dict[str, int], total: int) -> dict[str, int]:
     n = sum(sizes.values())
     exact = {t: total * size / n for t, size in sizes.items()}
     out = {t: max(1, math.floor(x)) for t, x in exact.items()}
-    by_rest = sorted(out, key=lambda t: (math.floor(exact[t]) - exact[t], t))
+    # Sort by what is still missing: a type already raised to 1 has out > exact, so it comes last.
+    by_rest = sorted(out, key=lambda t: (out[t] - exact[t], t))
     for t in by_rest[: max(0, total - sum(out.values()))]:
         out[t] += 1
     # Only if many tiny types were raised to 1: take the surplus from the largest types.
@@ -98,7 +99,7 @@ def skip_reason(
     """Why ``story`` cannot be chosen; ``""`` if it can. ``used`` is from :func:`eval_groups`."""
     albums, owners, photos = used
     info = [images.get(p) for p in story.photo_ids]
-    if len(set(story.photo_ids)) != 5:
+    if len(story.photo_ids) != 5 or len(set(story.photo_ids)) != 5:
         return "not five different photos"
     if story.story_id in SKIP_STORIES or not all(story.sentences):
         return "broken or empty text"
