@@ -1,0 +1,56 @@
+# E1b – Qwen3-VL-4B LoRA on VIST (1,000 stratified train stories, 24 GB GPU).
+# Effective batch 16: 1,000 / 16 = 63 steps/epoch -> 3 epochs = 189 steps (9 evals, 3/epoch).
+experiment:
+  id: E1b
+  name: vist_4b
+  seed: 42
+
+model:
+  name: Qwen/Qwen3-VL-4B-Instruct
+  load_in_4bit: false
+  dtype: bfloat16
+  attn_implementation: sdpa
+
+data:
+  datasets: [vist]
+  split: val                  # dev split for post-train generation (vist/test is Frozen Test)
+  max_image_side: 448
+  subset: dev200
+
+prompt:
+  ids: [P3]                   # provisional: update to E0 dev winner after p13-eval finishes
+  train_id: P3
+
+generation:
+  max_new_tokens: 512
+  do_sample: false
+  batch_size: 1
+  backend: transformers
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  train_vision_tower: false
+
+train:
+  per_device_batch_size: 1
+  grad_accum: 16              # effective batch 16
+  learning_rate: 2.0e-4
+  epochs: 3
+  gradient_checkpointing: true
+  max_seq_len: 2048
+  eval_steps: 21              # 3 evals per epoch (63 steps/epoch), including final step 189
+  save_steps: 21
+  train_split: train
+  train_subset: "1000"
+  eval_split: val
+
+logging:
+  wandb: false
+
+hub:
+  push_adapter: false         # set true + repo_id to upload (always private)
+  repo_id: null
+  private: true

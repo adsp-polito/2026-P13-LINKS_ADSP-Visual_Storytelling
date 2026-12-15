@@ -124,3 +124,37 @@ def test_train_subset_validation_and_numeric_coercion():
     for bad in ["full", "0710", "../x", "BadTag"]:
         with pytest.raises(ConfigError, match="train_subset"):
             load_config("configs/e1_lora_2b_6gb.yaml", [f"train.train_subset={bad}"])
+
+
+def test_e1a_and_e1b_configs_match_splits_and_aligned_steps():
+    from p13.train.sft import estimate_total_steps
+
+    e1a = load_config("configs/e1a_vwp_4b.yaml")
+    assert (e1a.experiment.id, e1a.data.datasets) == ("E1a", ["vwp"])
+    assert (e1a.data.split, e1a.data.subset) == ("train", "dev200")
+    assert (e1a.train.train_split, e1a.train.train_subset, e1a.train.eval_split) == (
+        "train",
+        "5265",
+        "train",
+    )
+    assert e1a.effective_batch_size == 16
+    assert (e1a.train.eval_steps, e1a.train.save_steps) == (66, 66)
+    assert estimate_total_steps(e1a, 5265) == 330
+    assert 330 % e1a.train.eval_steps == 0
+    assert e1a.generation.max_new_tokens == 512
+    assert get_prompt(e1a.prompt.train_id)
+
+    e1b = load_config("configs/e1b_vist_4b.yaml")
+    assert (e1b.experiment.id, e1b.data.datasets) == ("E1b", ["vist"])
+    assert (e1b.data.split, e1b.data.subset) == ("val", "dev200")
+    assert (e1b.train.train_split, e1b.train.train_subset, e1b.train.eval_split) == (
+        "train",
+        "1000",
+        "val",
+    )
+    assert e1b.effective_batch_size == 16
+    assert (e1b.train.eval_steps, e1b.train.save_steps) == (21, 21)
+    assert estimate_total_steps(e1b, 1000) == 189
+    assert 189 % e1b.train.eval_steps == 0
+    assert e1b.generation.max_new_tokens == 512
+    assert get_prompt(e1b.prompt.train_id)
