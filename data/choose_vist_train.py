@@ -19,8 +19,11 @@ Rules:
 
 Reserve: ``RESERVE_SHARE`` per event type, at least ``MIN_RESERVE`` where the type has enough
 albums. A main story whose photos turn out to be missing is replaced by the reserve story of the
-same event type with the lowest ``order``. Missing stories come in clusters (in part 10, 3 of the
-8 main ``racing`` stories), so a small reserve is not enough.
+same event type with the lowest ``order``. Unusable stories (Flickr's "no longer available"
+image, broken files) can come together in one event type (2 main ``party`` and 2 main
+``amusement_park`` stories in the real image parts), so a small reserve is not enough. If an
+event type has no complete reserve story left, its slot stays empty and the final list is a bit
+shorter than 1,000.
 
 The file is a ``.tsv`` on purpose: ``p13-prepare`` reads every ``vist_train_*.txt`` in
 ``data/splits/`` and stops if a listed story cannot be built. The final list will be
