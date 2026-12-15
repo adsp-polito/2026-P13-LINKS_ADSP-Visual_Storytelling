@@ -5,28 +5,31 @@ Owner: Behrad.
 Design highlights:
 
 * Pure helpers (:func:`load_train_records`, :func:`load_eval_records`,
-  :func:`check_train_leakage`, :func:`verify_resume_config`, :func:`build_train_messages`,
-  :func:`assistant_header_ids`, :func:`find_assistant_start`, :func:`mask_prompt_labels`,
-  :func:`decode_batch_labels`, :func:`build_lora_kwargs`, :func:`build_training_args_kwargs`)
+  :func:`check_train_leakage`, :func:`estimate_total_steps`, :func:`warn_eval_schedule`,
+  :func:`verify_resume_config`, :func:`build_train_messages`, :func:`assistant_header_ids`,
+  :func:`find_assistant_start`, :func:`mask_prompt_labels`, :func:`decode_batch_labels`,
+  :func:`build_lora_kwargs`, :func:`build_training_args_kwargs`)
   have no ``torch`` dependency so they run in CPU-only CI.
 * Training requires an explicit committed ``train.train_subset`` list (refusing ``None`` and
-  ``full``), blocks ``aesop`` (strictly unseen), blocks held-out test splits, and checks that
-  training IDs do not overlap train-time eval IDs or ``eval.calibration_subset``.
+  ``full``), blocks ``aesop`` (strictly unseen), blocks held-out test splits, checks that
+  training IDs do not overlap train-time eval IDs or ``eval.calibration_subset``, and fails
+  if the eval split or subset is missing (unless ``train.eval_steps=0``).
 * :class:`VLMDataCollator` temporarily uses right padding during collation (restoring the
   processor's original ``padding_side`` afterwards), masks prompt, image, assistant-header,
   and padding tokens with ``-100`` so loss is computed only on the story, truncates safely
   without cutting visual tokens, and counts how many sequences hit ``max_seq_len``.
-* :func:`train` writes ``resolved_config.yaml`` before training starts (and refuses to resume
-  checkpoints written by a different config), keeps all adapter checkpoints under
-  ``cfg.run_dir / "checkpoints"``, loads the best checkpoint by ``eval_loss`` when eval and
-  save steps align, saves the adapter to ``cfg.run_dir / "adapter"``, and optionally pushes
-  privately to the Hugging Face Hub.
+* :func:`train` writes ``resolved_config.yaml`` before training starts (refusing to resume
+  checkpoints written by a different config, ignoring ``hub`` and ``logging``), warns if the
+  final step is not evaluated, keeps all adapter checkpoints under ``cfg.run_dir / "checkpoints"``,
+  loads and logs the best checkpoint by ``eval_loss`` when eval and save steps align, saves the
+  adapter to ``cfg.run_dir / "adapter"``, and optionally pushes privately to the Hugging Face Hub.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
+import math
 import os
 import re
 from collections.abc import Callable, Collection, Sequence
@@ -53,6 +56,7 @@ DEFAULT_VISION_TARGET_MODULES: tuple[str, ...] = ("qkv", "proj", "linear_fc1", "
 _VISION_BATCH_KEYS = frozenset(
     {"pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"}
 )
+_RESUME_IGNORED_SECTIONS = frozenset({"hub", "logging"})
 
 
 # ---------------------------------------------------------------- data & leakage guards
@@ -179,14 +183,20 @@ def load_train_records(cfg: ExperimentConfig) -> list[StoryRecord]:
 
 
 def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
-    """Load dev-time validation records from ``cfg.train.eval_split`` if available.
+    """Load dev-time validation records from ``cfg.train.eval_split``.
 
-    Blocks ``aesop`` and any Frozen Test split. If the validation split or subset file is
-    missing on disk, logs a warning and returns ``[]`` so train-only smoke runs still work.
+    Blocks ``aesop`` and any Frozen Test split. Set ``train.eval_steps = 0`` to disable
+    train-time evaluation; otherwise a missing split, subset file, or empty eval set fails
+    loudly so validation is never skipped by mistake.
     """
-    split = cfg.train.eval_split
-    if cfg.train.eval_steps <= 0 or not split:
+    if cfg.train.eval_steps <= 0:
         return []
+    split = cfg.train.eval_split
+    if not split:
+        raise ValueError(
+            "train.eval_split is empty while train.eval_steps > 0; "
+            "set train.eval_split or pass --set train.eval_steps=0 to train without validation"
+        )
     records: list[StoryRecord] = []
     for ds in cfg.data.datasets:
         _assert_trainable_dataset(ds, purpose="train-time evaluation")
@@ -195,7 +205,14 @@ def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
             split_records = read_split_records(cfg, ds, split)
             records.extend(_filter_by_subset(cfg, ds, split, split_records, cfg.data.subset))
         except FileNotFoundError as exc:
-            log.warning("skipping train-time eval for %s/%s: %s", ds, split, exc)
+            raise FileNotFoundError(
+                f"{exc} (pass --set train.eval_steps=0 to train without validation)"
+            ) from exc
+    if not records:
+        raise ValueError(
+            f"no train-time eval records found for {cfg.data.datasets}/{split}/{cfg.data.subset} "
+            "(pass --set train.eval_steps=0 to train without validation)"
+        )
     return records
 
 
@@ -532,8 +549,69 @@ def build_training_args_kwargs(
     return kwargs
 
 
+def estimate_total_steps(cfg: ExperimentConfig, n_train: int) -> int:
+    """Estimate total optimizer steps for single-device Trainer (matching HF ceil math)."""
+    if n_train <= 0:
+        raise ValueError(f"n_train must be > 0, got {n_train}")
+    if cfg.train.max_steps > 0:
+        return cfg.train.max_steps
+    steps_per_epoch = max(1, math.ceil(n_train / cfg.effective_batch_size))
+    return max(1, math.ceil(cfg.train.epochs * steps_per_epoch))
+
+
+def warn_eval_schedule(cfg: ExperimentConfig, n_train: int, *, has_eval: bool) -> int:
+    """Warn if eval/save steps will skip validation or leave the last step unevaluated."""
+    total_steps = estimate_total_steps(cfg, n_train)
+    if not has_eval or cfg.train.eval_steps <= 0:
+        return total_steps
+
+    eval_steps = cfg.train.eval_steps
+    save_steps = cfg.train.save_steps
+    if total_steps < eval_steps:
+        log.warning(
+            "estimated total steps (%d) < train.eval_steps (%d): no validation will run "
+            "during training",
+            total_steps,
+            eval_steps,
+        )
+    elif total_steps % eval_steps != 0:
+        last_eval = (total_steps // eval_steps) * eval_steps
+        log.warning(
+            "estimated total steps (%d) is not a multiple of train.eval_steps (%d): "
+            "last validation runs at step %d, leaving %d final step(s) unevaluated",
+            total_steps,
+            eval_steps,
+            last_eval,
+            total_steps - last_eval,
+        )
+    elif (
+        save_steps > 0
+        and save_steps != eval_steps
+        and save_steps % eval_steps == 0
+        and (total_steps < save_steps or total_steps % save_steps != 0)
+    ):
+        last_saved = (total_steps // save_steps) * save_steps
+        log.warning(
+            "estimated total steps (%d) is not a multiple of train.save_steps (%d): "
+            "with load_best_model_at_end=True, the last candidate checkpoint is at step %d",
+            total_steps,
+            save_steps,
+            last_saved,
+        )
+    return total_steps
+
+
+def _resume_fingerprint(cfg: ExperimentConfig) -> dict[str, Any]:
+    """Config dict used for resume checks, ignoring ``hub`` and ``logging``."""
+    return {k: v for k, v in cfg.to_dict().items() if k not in _RESUME_IGNORED_SECTIONS}
+
+
 def verify_resume_config(cfg: ExperimentConfig, checkpoints_dir: Path, resolved_path: Path) -> bool:
-    """Return True if valid matching checkpoints exist to resume from; fail on mismatch."""
+    """Return True if valid matching checkpoints exist to resume from; fail on mismatch.
+
+    Ignores ``hub`` and ``logging`` sections so a finished run can be resumed to push an
+    adapter to the Hub or change logging settings without re-training.
+    """
     has_ckpt = checkpoints_dir.is_dir() and any(checkpoints_dir.glob("checkpoint-*"))
     if not has_ckpt:
         return False
@@ -545,8 +623,8 @@ def verify_resume_config(cfg: ExperimentConfig, checkpoints_dir: Path, resolved_
     raw = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise RuntimeError(f"cannot resume {cfg.run_dir}: {resolved_path} is not a YAML mapping")
-    existing = parse_config_dict(raw).to_dict()
-    if existing != cfg.to_dict():
+    existing = _resume_fingerprint(parse_config_dict(raw))
+    if existing != _resume_fingerprint(cfg):
         raise RuntimeError(
             f"cannot resume {cfg.run_dir}: {resolved_path} does not match current config; "
             f"use a new experiment.name or delete {cfg.run_dir}"
@@ -648,6 +726,7 @@ def train(
         cfg.train.eval_split,
         cfg.data.subset,
     )
+    warn_eval_schedule(cfg, len(train_records), has_eval=bool(eval_records))
 
     if loader is load_model:
         model, processor = load_model(cfg, plan=load_plan)
@@ -722,6 +801,22 @@ def train(
             "collated sequences hitting max_seq_len=%d: 0 / %d",
             cfg.train.max_seq_len,
             collator.n_sequences,
+        )
+
+    state = getattr(trainer, "state", None)
+    best_ckpt = getattr(state, "best_model_checkpoint", None)
+    best_metric = getattr(state, "best_metric", None)
+    if best_ckpt is not None:
+        metric_str = (
+            f"{best_metric:.4f}"
+            if isinstance(best_metric, int | float) and not isinstance(best_metric, bool)
+            else str(best_metric)
+        )
+        log.info("loaded best checkpoint: %s (eval_loss=%s)", best_ckpt, metric_str)
+    elif args_kwargs.get("load_best_model_at_end"):
+        log.warning(
+            "load_best_model_at_end was enabled, but no best checkpoint was recorded; "
+            "saving final model weights"
         )
 
     adapter_dir.mkdir(parents=True, exist_ok=True)

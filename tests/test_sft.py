@@ -28,12 +28,14 @@ from p13.train.sft import (
     build_training_args_kwargs,
     check_train_leakage,
     decode_batch_labels,
+    estimate_total_steps,
     find_assistant_start,
     load_eval_records,
     load_train_records,
     mask_prompt_labels,
     train,
     verify_resume_config,
+    warn_eval_schedule,
 )
 
 
@@ -510,14 +512,99 @@ def test_load_train_and_eval_records_guards_and_overlap_checks(tmp_path, caplog)
     with pytest.raises(FileNotFoundError, match="vwp_train_dev2"):
         load_train_records(cfg_vwp_ok)
 
-    # Missing eval split warns and returns [] instead of crashing.
+    # Missing eval split or subset list fails loudly unless eval_steps=0.
     (tmp_path / "processed" / "vist_val.jsonl").unlink()
-    with caplog.at_level(logging.WARNING):
-        assert load_eval_records(cfg) == []
-    assert "skipping train-time eval" in caplog.text
+    with pytest.raises(FileNotFoundError, match=r"eval_steps=0"):
+        load_eval_records(cfg)
 
-    # eval_steps <= 0 disables eval loading.
+    _write_records(tmp_path, "vist", "val", ["v1", "v2", "v3"])
+    (tmp_path / "splits" / "vist_val_dev2.txt").unlink()
+    with pytest.raises(FileNotFoundError, match=r"eval_steps=0"):
+        load_eval_records(cfg)
+
+    with pytest.raises(ValueError, match=r"train\.eval_split is empty"):
+        load_eval_records(_make_cfg(tmp_path, train={"eval_split": ""}))
+
+    # eval_steps <= 0 disables eval loading even when eval files are missing.
     assert load_eval_records(_make_cfg(tmp_path, train={"eval_steps": 0})) == []
+
+
+def test_estimate_total_steps_and_warn_eval_schedule(tmp_path, caplog):
+    # E1a aligned: 5265 / 16 = 330 steps, 5 evals at 66..330 -> no warning.
+    cfg_e1a = _make_cfg(
+        tmp_path,
+        train={
+            "per_device_batch_size": 1,
+            "grad_accum": 16,
+            "epochs": 1.0,
+            "eval_steps": 66,
+            "save_steps": 66,
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        assert estimate_total_steps(cfg_e1a, 5265) == 330
+        assert warn_eval_schedule(cfg_e1a, 5265, has_eval=True) == 330
+    assert caplog.text == ""
+
+    # E1b aligned: 1000 / 16 = 63 steps/epoch -> 3 epochs = 189 steps, 9 evals at 21..189.
+    cfg_e1b = _make_cfg(
+        tmp_path,
+        train={
+            "per_device_batch_size": 1,
+            "grad_accum": 16,
+            "epochs": 3.0,
+            "eval_steps": 21,
+            "save_steps": 21,
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        assert warn_eval_schedule(cfg_e1b, 1000, has_eval=True) == 189
+    assert caplog.text == ""
+
+    # Default eval_steps=200 on E1a leaves final 130 steps unevaluated.
+    cfg_e1a_bad = _make_cfg(
+        tmp_path,
+        train={
+            "per_device_batch_size": 1,
+            "grad_accum": 16,
+            "epochs": 1.0,
+            "eval_steps": 200,
+            "save_steps": 200,
+        },
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert warn_eval_schedule(cfg_e1a_bad, 5265, has_eval=True) == 330
+    assert "last validation runs at step 200, leaving 130 final step(s) unevaluated" in caplog.text
+
+    # eval_steps > total_steps warns that no validation will run at all.
+    cfg_e1b_bad = _make_cfg(
+        tmp_path,
+        train={
+            "per_device_batch_size": 1,
+            "grad_accum": 16,
+            "epochs": 2.0,
+            "eval_steps": 200,
+            "save_steps": 200,
+        },
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert warn_eval_schedule(cfg_e1b_bad, 1000, has_eval=True) == 126
+    assert "no validation will run" in caplog.text
+
+    # max_steps override works and save_steps multiple mismatch warns cleanly.
+    cfg_smoke = _make_cfg(tmp_path, train={"max_steps": 4, "eval_steps": 2, "save_steps": 2})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert warn_eval_schedule(cfg_smoke, 5265, has_eval=True) == 4
+    assert caplog.text == ""
+
+    cfg_save_gap = _make_cfg(tmp_path, train={"max_steps": 63, "eval_steps": 21, "save_steps": 42})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert warn_eval_schedule(cfg_save_gap, 1000, has_eval=True) == 63
+    assert "last candidate checkpoint is at step 42" in caplog.text
 
 
 # ---------------------------------------------------------------- resume & end-to-end train()
@@ -535,22 +622,29 @@ def test_verify_resume_config_guards(tmp_path):
     with pytest.raises(RuntimeError, match="missing"):
         verify_resume_config(cfg, ckpt_dir, resolved)
 
-    # Matching config allows resume.
+    # Matching config allows resume, including hub/logging changes (e.g. post-train Hub push).
     resolved.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
     assert verify_resume_config(cfg, ckpt_dir, resolved) is True
 
-    # Changed config (e.g. learning rate) must refuse resume.
+    cfg_hub_log = _make_cfg(
+        tmp_path,
+        hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": True},
+        logging={"wandb": True, "level": "DEBUG"},
+    )
+    assert verify_resume_config(cfg_hub_log, ckpt_dir, resolved) is True
+
+    # Changed training/model/prompt config must refuse resume.
     cfg_other = _make_cfg(tmp_path, train={"learning_rate": 1e-4})
     with pytest.raises(RuntimeError, match="does not match current config"):
         verify_resume_config(cfg_other, ckpt_dir, resolved)
 
 
-def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path):
+def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path, caplog):
     _write_records(tmp_path, "vist", "train", ["t1", "t2"])
     _write_records(tmp_path, "vist", "val", ["v1", "v2"])
     write_ids(tmp_path / "splits" / "vist_train_train2.txt", ["t1", "t2"])
     write_ids(tmp_path / "splits" / "vist_val_dev2.txt", ["v1", "v2"])
-    cfg = _make_cfg(tmp_path)
+    cfg = _make_cfg(tmp_path, train={"eval_steps": 1, "save_steps": 1})
 
     loader_calls = 0
 
@@ -603,6 +697,10 @@ def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path
             self.processing_class = processing_class
             self.resume_arg = "unset"
             self.config_existed_before_train = False
+            self.state = SimpleNamespace(
+                best_model_checkpoint=str(Path(args_kwargs["output_dir"]) / "checkpoint-1"),
+                best_metric=1.8423,
+            )
 
         def train(self, resume_from_checkpoint=None):
             self.resume_arg = resume_from_checkpoint
@@ -627,14 +725,15 @@ def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path
         return m
 
     pushed: list[tuple[Path, str, bool]] = []
-    adapter_dir = train(
-        cfg,
-        loader=lambda c: (fake_model, fake_proc),
-        peft_builder=_peft_builder,
-        trainer_factory=_trainer_factory,
-        hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
-        plan=plan_load(cfg, cuda=True, bf16_supported=True),
-    )
+    with caplog.at_level(logging.INFO):
+        adapter_dir = train(
+            cfg,
+            loader=lambda c: (fake_model, fake_proc),
+            peft_builder=_peft_builder,
+            trainer_factory=_trainer_factory,
+            hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
+            plan=plan_load(cfg, cuda=True, bf16_supported=True),
+        )
 
     assert adapter_dir == cfg.run_dir / "adapter"
     assert (adapter_dir / "adapter_config.json").is_file()
@@ -645,40 +744,55 @@ def test_train_end_to_end_writes_config_before_train_resumes_and_pushes(tmp_path
     assert created_trainers[0].config_existed_before_train is True
     assert created_trainers[0].eval_dataset is not None
     assert fake_proc.tokenizer.padding_side == "left"
+    assert "loaded best checkpoint:" in caplog.text
+    assert "checkpoint-1 (eval_loss=1.8423)" in caplog.text
     assert pushed == []
 
     reloaded = load_config(cfg.run_dir / "resolved_config.yaml")
     assert reloaded.experiment.name == "test_sft"
 
     # Existing checkpoint with DIFFERENT config must refuse to resume before loading model.
-    (cfg.run_dir / "checkpoints" / "checkpoint-10").mkdir(parents=True)
-    cfg_diff = _make_cfg(tmp_path, train={"learning_rate": 5e-5})
+    (cfg.run_dir / "checkpoints" / "checkpoint-1").mkdir(parents=True)
+    cfg_diff = _make_cfg(tmp_path, train={"eval_steps": 1, "save_steps": 1, "learning_rate": 5e-5})
     with pytest.raises(RuntimeError, match="does not match current config"):
         train(cfg_diff, loader=fail_if_loaded)
 
-    # Matching config with checkpoint-* resumes cleanly.
+    # Resuming an existing run with hub/logging changed works and pushes privately.
+    cfg_resume_push = _make_cfg(
+        tmp_path,
+        train={"eval_steps": 1, "save_steps": 1},
+        hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": True},
+        logging={"wandb": False, "level": "DEBUG"},
+    )
     train(
-        cfg,
+        cfg_resume_push,
         loader=lambda c: (fake_model, fake_proc),
         peft_builder=_peft_builder,
         trainer_factory=_trainer_factory,
         hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
-        plan=plan_load(cfg, cuda=True, bf16_supported=True),
+        plan=plan_load(cfg_resume_push, cuda=True, bf16_supported=True),
     )
     assert created_trainers[1].resume_arg is True
+    assert pushed == [(cfg_resume_push.run_dir / "adapter", "adsp-polito/e1-test", True)]
 
-    # Fresh run with hub push enabled pushes privately.
-    cfg_push = _make_cfg(
+    # Warn if load_best_model_at_end is on but trainer recorded no best checkpoint.
+    def _no_best_trainer_factory(**kwargs):
+        tr = _FakeTrainer(**kwargs)
+        tr.state = SimpleNamespace(best_model_checkpoint=None, best_metric=None)
+        return tr
+
+    cfg_nobest = _make_cfg(
         tmp_path,
-        experiment={"id": "E1", "name": "test_push", "seed": 42},
-        hub={"push_adapter": True, "repo_id": "adsp-polito/e1-test", "private": True},
+        experiment={"id": "E1", "name": "test_nobest", "seed": 42},
+        train={"eval_steps": 1, "save_steps": 1},
     )
-    train(
-        cfg_push,
-        loader=lambda c: (fake_model, fake_proc),
-        peft_builder=_peft_builder,
-        trainer_factory=_trainer_factory,
-        hub_pusher=lambda d, repo, *, private: pushed.append((d, repo, private)),
-        plan=plan_load(cfg_push, cuda=True, bf16_supported=True),
-    )
-    assert pushed == [(cfg_push.run_dir / "adapter", "adsp-polito/e1-test", True)]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        train(
+            cfg_nobest,
+            loader=lambda c: (fake_model, fake_proc),
+            peft_builder=_peft_builder,
+            trainer_factory=_no_best_trainer_factory,
+            plan=plan_load(cfg_nobest, cuda=True, bf16_supported=True),
+        )
+    assert "no best checkpoint was recorded" in caplog.text
