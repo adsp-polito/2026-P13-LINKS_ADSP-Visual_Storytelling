@@ -31,6 +31,28 @@ least 100,000 people). GeoNames changes daily, so the download date and file has
 DII = descriptions of images in isolation · DIS = descriptions of images in sequence ·
 SIS = stories of images in sequence (our training target).
 
+## VIST (Visual Storytelling)
+
+- Text: SIS `text` (lower-cased, tokenised), detokenised by `p13.data.text.detokenize`.
+  VIST hides every WORD of a name: people as `[male]` / `[female]`, places and organizations
+  as BARE `location` / `organization` words ("Minute Maid Park" -> `location location
+  location`). `original_text` is read only to find which bare words hide a name (a real
+  "location" stays); it is never written to the JSONL.
+- Broken characters (UTF-8 read as cp1252, up to three times) are repaired: "café" gets its
+  accent back, curly apostrophes become `'` (4 val, 9 test, 77 train sentences). One train
+  story stays partly broken (6890, a character is lost in the source).
+- A run of placeholders is one name and becomes one phrase: "a man", "a woman", "a place",
+  "an organization", then "the …". Titles and nearby words pick the phrase: "mrs. Gregg" ->
+  "the woman", "Dr. X" -> "a doctor", "St. Patrick's Day" -> "a saint's day", "my friend
+  Lucy" -> "my friend", "a dog named Max ran" -> "a dog ran", "little Jimmy" -> "a little
+  boy", "baby James" -> "a baby" (rules in `rewrite_story_placeholders`). DII / DIS keep the
+  simple rewrite (`rewrite_placeholders`).
+- Known limits (for the report): the anonymiser sometimes tagged the wrong thing ("Sydney had
+  fun" -> "a place had fun", "the DSLR" -> "the organization"); names used as modifiers read
+  oddly ("the man statue" for "the Abraham Lincoln statue", "an organization game"); and
+  "the man" / "the woman" can point to a different person than the first mention, or to a
+  pet ("our dog ... a man ran").
+
 ## VWP (Visual Writing Prompts)
 
 - Paper: Hong et al., TACL 2023 – https://vwprompt.github.io/

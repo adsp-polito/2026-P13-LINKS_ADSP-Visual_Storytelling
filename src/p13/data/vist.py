@@ -10,22 +10,39 @@ Expected raw layout (see ``data/README.md``)::
 Pipeline for :func:`prepare`:
 
 1. Group SIS annotations by ``story_id``; order photos by ``worker_arranged_photo_order``.
-   Every story must come from one ``album_id`` (else ``ValueError``).
+   Every story must come from one ``album_id`` (else ``ValueError``). Broken characters are
+   repaired (:func:`repair_mojibake`) and bare placeholders get their brackets here (see
+   "Placeholders" below).
 2. Drop a whole sequence if any image is missing or broken (``images.is_valid_image``).
 3. Resize images to long side ≤ ``cfg.data.max_image_side`` (``images.resize_long_side``)
    into ``data/images/vist/<split>/``.
 4. Rewrite placeholders ``[male]`` / ``[female]`` / ``[location]`` / ``[organization]``
-   (:func:`rewrite_placeholders`), then undo PTB tokenisation (``text.detokenize``:
-   "does n't" -> "doesn't", "home ." -> "home.").
+   in the story (:func:`rewrite_story_placeholders`), then undo PTB tokenisation
+   (``text.detokenize``: "does n't" -> "doesn't", "home ." -> "home.").
 5. Attach per-photo DII / DIS text if those files exist.
 6. Write ``data/processed/vist_<split>.jsonl`` (``write_jsonl``), ``vist_<split>_groups.tsv``
    (id -> album, for the cluster bootstrap in eval) and the committed id lists, at most one
    story per album: for val the dev list (``vist_val_dev200``), for test the final test list
    (``vist_test_1010``). See :func:`_write_id_lists`.
+
+Placeholders in the story text. VIST hid names word by word. In the SIS ``text`` people are
+``[male]`` / ``[female]``, but places and organizations are the BARE words ``location`` /
+``organization``: "Minute Maid Park" -> ``location location location``. The same words are also
+used normally ("a unique location"), so the rules run in this order:
+
+a. mark: bare words that hide a name -> ``[location]`` / ``[organization]``
+   (:func:`mark_bare_placeholders`);
+b. collapse runs: several placeholders in a row are one name;
+c. context rules: the word before picks the phrase (titles, "st.", "my friend", "named", ...);
+d. article fix: "a organization" -> "an organization", "the [location]" -> "the place".
+
+b-d are :func:`rewrite_story_placeholders`. ``original_text`` is used only in step a, to find the
+positions of the placeholders; it is never written to the JSONL.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -90,6 +107,196 @@ def rewrite_placeholders(text: str) -> str:
     return _PLACEHOLDER_RE.sub(sub, text)
 
 
+# Typographic characters that only appear after the repair -> the plain ones VIST uses.
+_PLAIN_PUNCTUATION = str.maketrans({"\u2018": "'", "\u2019": "'", "\u2026": "..."})
+# Upper-case letters that start a broken sequence; they never occur in repaired (lower-case) text.
+_STILL_BROKEN_RE = re.compile("[\u00c2\u00c3]")
+
+
+def repair_mojibake(text: str) -> str:
+    """Undo UTF-8 text that was read as cp1252, up to three times in a row in the VIST files.
+
+    Repeats "encode as cp1252, decode as UTF-8" until it fails, so "caf\u00e9" comes back with
+    its accent; then curly apostrophes and the one-character ellipsis become plain ASCII. ASCII
+    text is returned as it is. A sentence that lost a character in the source (train 6890) stays
+    partly broken; :func:`group_sis` counts those.
+    """
+    if text.isascii():
+        return text
+    while True:
+        try:
+            repaired = text.encode("cp1252").decode("utf-8")
+        except UnicodeError:
+            break
+        if repaired == text:
+            break
+        text = repaired
+    return text.translate(_PLAIN_PUNCTUATION)
+
+
+# In SIS ``text`` VIST hid every word of a place or organization name as a BARE word
+# (no brackets): "Minute Maid Park" -> "location location location". Only ``original_text``
+# shows which bare words hide a name ("a unique location" is a real word). It is read only for
+# that and is never written to the JSONL.
+_BARE_PLACEHOLDERS: dict[str, str] = {"location": "[location]", "organization": "[organization]"}
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def mark_bare_placeholders(text: str, original: str) -> tuple[str, bool]:
+    """Bracket the bare ``location`` / ``organization`` words of ``text`` that hide a name.
+
+    If ``original`` does not have the word at all, every bare one is a placeholder. Otherwise
+    the tokens of ``text`` are lined up with the words of ``original`` (``difflib``) and only
+    the unmatched ones are. Returns ``(text, ok)``: ``ok`` is False, and ``text`` is returned
+    unchanged, when the line-up does not agree with the word counts (0 such sentences in the
+    real train/val/test files).
+    """
+    tokens = text.split()
+    words = _WORD_RE.findall(original.lower())
+    out = list(tokens)
+    for word, bracketed in _BARE_PLACEHOLDERS.items():
+        n_text = tokens.count(word)
+        if not n_text:
+            continue
+        n_original = words.count(word)
+        real: set[int] = set()
+        if n_original:
+            matcher = difflib.SequenceMatcher(None, tokens, words, autojunk=False)
+            for block in matcher.get_matching_blocks():
+                real.update(range(block.a, block.a + block.size))
+        hidden = [i for i, t in enumerate(tokens) if t == word and i not in real]
+        if len(hidden) != max(n_text - n_original, 0):
+            return text, False
+        for i in hidden:
+            out[i] = bracketed
+    return (" ".join(out), True) if out != tokens else (text, True)
+
+
+# Context rules of :func:`rewrite_story_placeholders` (words compared lower-case, final "."
+# removed, so "mr" and "mr." are the same). Edit here if the team decides otherwise.
+_PERSON_NOUN = {"[male]": "man", "[female]": "woman"}
+_OTHER_NOUN = {"[location]": "place", "[organization]": "organization"}
+# Not "that": before a name it joins two clauses ("i heard that [male] won" -> "that a man won").
+_DETERMINERS = frozenset(
+    {
+        *("a", "an", "the", "this", "these", "those", "some"),
+        *("my", "our", "your", "his", "her", "their", "its"),
+    }
+)
+_TITLE_NOUN = {"mr": "man", "mrs": "woman", "ms": "woman", "miss": "woman", "dr": "doctor"}
+# "i 'll miss [female]" is the verb, but "going to miss [female] 's for preschool" is a title.
+_MISS_VERB_AFTER = frozenset({"i", "you", "we", "they", "to", "will", "'ll", "not", "n't"})
+_SAINT_WORDS = frozenset({"st", "saint"})
+# Relation and pet words: "my friend [female]" -> "my friend" (the word already says who).
+# Not "friends": a list of names follows it ("my friends [female] and [male] were there").
+_RELATION_WORDS = frozenset(
+    {
+        *("friend", "buddy", "pal", "boyfriend", "girlfriend", "fiance", "fiancee"),
+        *("wife", "husband", "brother", "sister", "son", "daughter"),
+        *("uncle", "aunt", "cousin", "nephew", "niece", "grandson", "granddaughter"),
+        *("grandpa", "grandma", "grandfather", "grandmother", "granny", "nana", "papa"),
+        *("mom", "dad", "mother", "father", "mommy", "daddy", "coach", "neighbor", "teacher"),
+        *("dog", "cat", "puppy"),
+    }
+)
+# "a dog named [male] ran" -> "a dog ran", but "she was named [female]" stays as it is.
+_NAMED_KEPT_AFTER = frozenset(["is", "was", "were", "be", "been", "being", "got"])
+_LITTLE_NOUN = {"man": "little boy", "woman": "little girl"}
+
+
+def _is_verb_miss(out: list[str], next_token: str) -> bool:
+    """True if the last word of ``out`` is the verb "miss", not the title."""
+    return (
+        out[-1].lower() == "miss"
+        and len(out) >= 2
+        and out[-2].lower() in _MISS_VERB_AFTER
+        and next_token != "'s"
+    )
+
+
+def _indefinite(noun: str) -> str:
+    return "an" if noun[0] in "aeiou" else "a"
+
+
+def _append_noun(out: list[str], noun: str, seen: set[str], *, definite: bool = False) -> None:
+    """Append ``noun`` with a fitting article; ``seen`` = nouns already mentioned in the story.
+
+    After "a"/"an" only the article is fixed ("a organization" -> "an organization"); after
+    another determiner the bare noun is used ("my [female]" -> "my woman", "the [location]"
+    -> "the place"); otherwise "a <noun>" for the first mention and "the <noun>" after.
+    """
+    prev = out[-1].lower() if out else ""
+    if prev in ("a", "an"):
+        out[-1] = _indefinite(noun)
+        out.append(noun)
+    elif prev in _DETERMINERS:
+        out.append(noun)
+    elif definite or noun in seen:
+        out.append(f"the {noun}")
+    else:
+        out.append(f"{_indefinite(noun)} {noun}")
+    seen.add(noun)
+
+
+def rewrite_story_placeholders(text: str) -> str:
+    """Rewrite the placeholders of one tokenised story into generic noun phrases.
+
+    1. A run of placeholders is one name: ``[male] [male]`` ("Baby David") and a mixed-gender
+       ``[female] [male]`` ("Marilyn Monroe") are one person, with the gender of the first
+       word; ``[location]`` / ``[organization]`` runs merge only with the same type.
+    2. The word before decides the phrase: mr / mrs / ms / miss -> "the man" / "the woman"
+       (the title's gender wins); dr -> "a doctor"; st / saint -> "a saint" ("st. [male] 's
+       day" -> "a saint 's day"); a relation or pet word ("my friend [female]", "our dog
+       [male]") or "named" (unless after is / was / ...) -> the placeholder is dropped and
+       does not count as a mention; "little" -> "a little boy" / "a little girl"; "baby" ->
+       "a baby" ("baby [male] 's birthday" -> "a baby 's birthday", "my baby [female]" ->
+       "my baby").
+    3. Article: see :func:`_append_noun`.
+
+    :func:`rewrite_placeholders` (used for DII / DIS) is unchanged.
+    """
+    tokens = text.split()
+    out: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        key = tokens[i].lower()
+        if key not in PLACEHOLDERS:
+            out.append(tokens[i])
+            i += 1
+            continue
+        group = _PERSON_NOUN if key in _PERSON_NOUN else {key: ""}
+        i += 1
+        while i < len(tokens) and tokens[i].lower() in group:
+            i += 1
+
+        prev = out[-1].lower().rstrip(".") if out else ""
+        if key in _OTHER_NOUN:
+            _append_noun(out, _OTHER_NOUN[key], seen)
+        elif prev in _TITLE_NOUN and not _is_verb_miss(out, tokens[i] if i < len(tokens) else ""):
+            out.pop()
+            _append_noun(out, _TITLE_NOUN[prev], seen, definite=prev != "dr")
+        elif prev in _SAINT_WORDS:
+            out.pop()
+            _append_noun(out, "saint", seen)
+        elif prev in _RELATION_WORDS:
+            continue
+        elif prev == "named":
+            if len(out) >= 2 and out[-2].lower() in _NAMED_KEPT_AFTER:
+                _append_noun(out, _PERSON_NOUN[key], seen)
+            else:
+                out.pop()
+        elif prev == "little":
+            out.pop()
+            _append_noun(out, _LITTLE_NOUN[_PERSON_NOUN[key]], seen)
+        elif prev == "baby":
+            out.pop()
+            _append_noun(out, "baby", seen)
+        else:
+            _append_noun(out, _PERSON_NOUN[key], seen)
+    return " ".join(out)
+
+
 @dataclass(frozen=True)
 class RawStory:
     story_id: str
@@ -114,10 +321,30 @@ def group_sis(sis: dict) -> list[RawStory]:
     photos inside a story are sorted by ``worker_arranged_photo_order``. Raises
     ``ValueError`` if an annotation has no ``album_id`` or the annotations of one story
     name more than one ``album_id`` (0 such cases in the real train/val/test files).
+    Every sentence goes through :func:`repair_mojibake`, and then through
+    :func:`mark_bare_placeholders` if it has an ``original_text``.
     """
     by_story: dict[str, list[dict]] = defaultdict(list)
     for ann in _flatten(sis["annotations"]):
         by_story[str(ann["story_id"])].append(ann)
+
+    n_marked = n_unaligned = n_repaired = 0
+    still_broken: list[str] = []
+
+    def sentence(ann: dict) -> str:
+        nonlocal n_marked, n_unaligned, n_repaired
+        text = repair_mojibake(ann[TEXT_FIELD].strip())
+        n_repaired += text != ann[TEXT_FIELD].strip()
+        if _STILL_BROKEN_RE.search(text):
+            still_broken.append(str(ann["story_id"]))
+        original = ann.get("original_text")
+        if not original:
+            return text
+        marked, ok = mark_bare_placeholders(text, original)
+        n_unaligned += not ok
+        n_marked += marked.count("[location]") + marked.count("[organization]")
+        n_marked -= text.count("[location]") + text.count("[organization]")
+        return marked
 
     stories = []
     for story_id, anns in by_story.items():
@@ -131,10 +358,19 @@ def group_sis(sis: dict) -> list[RawStory]:
             RawStory(
                 story_id=story_id,
                 photo_ids=[str(a["photo_flickr_id"]) for a in anns],
-                sentences=[a[TEXT_FIELD].strip() for a in anns],
+                sentences=[sentence(a) for a in anns],
                 album_id=albums[0],
             )
         )
+    log.info(
+        "VIST SIS: %d bare location/organization words marked as placeholders; "
+        "%d sentences left unchanged because the line-up with original_text disagreed",
+        n_marked,
+        n_unaligned,
+    )
+    log.info("VIST SIS: broken characters repaired in %d sentences", n_repaired)
+    if still_broken:
+        log.warning("VIST SIS: characters still broken in stories %s", still_broken)
     return stories
 
 
@@ -206,7 +442,7 @@ def build_records(
         if not all(story.sentences):
             drops["empty_sentence"] += 1
             continue
-        text = detokenize(rewrite_placeholders(" ".join(story.sentences)))
+        text = detokenize(rewrite_story_placeholders(" ".join(story.sentences)))
         checks = [check(pid) for pid in story.photo_ids]
         failed = {c for c in checks if isinstance(c, str)}
         if failed:
