@@ -22,7 +22,9 @@ Output:
   last, so this file means "part done";
 * with ``--finish``: ``data/splits/vist_train_1000.txt``, ``vist_train_1000_events.tsv`` (our event
   types next to full train) and ``vist_train_1000_photos.tsv`` (album, part, date, SHA-256,
-  licence; the album shows that no photo comes from a val or test album).
+  licence; the album shows that no photo comes from a val or test album). ``date`` is the day of
+  the extraction, so after a new extraction on another day ``--finish`` stops with "exists with
+  other content" for the committed photo table even when every photo is the same.
 
 A main story without five good photos is replaced by the next complete reserve story of the same
 event type. If a type has no complete reserve left, its slot stays empty (as in
