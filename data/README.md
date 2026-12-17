@@ -52,6 +52,16 @@ SIS = stories of images in sequence (our training target).
   oddly ("the man statue" for "the Abraham Lincoln statue", "an organization game"); and
   "the man" / "the woman" can point to a different person than the first mention, or to a
   pet ("our dog ... a man ran").
+- Train (LoRA, E1b): only `vist_train_1000` (1,000 stories, one per album, all 69 event types
+  in the shares of full train, nothing shared with val / test). The stories were chosen before
+  any image was downloaded (`choose_vist_train.py` -> `vist_train_candidates.tsv`: 1,000 main
+  + 362 reserve). `extract_vist_train.py` takes only their photos out of the 13 official
+  image parts (274 GB, checked against the official sha1); a main story with a missing,
+  broken or "no longer available" photo is replaced by the next reserve story of its event
+  type. `vist_train_1000_events.tsv` compares our event types with full train;
+  `vist_train_1000_photos.tsv` lists every photo (album, part, SHA-256, licence).
+  `p13-prepare --split train` builds every train story whose photos are on disk (3,890), so
+  always train with the `1000` list, never on the full `vist_train.jsonl`.
 
 ## VWP (Visual Writing Prompts)
 
@@ -90,7 +100,7 @@ the E0 configs). `p13-prepare` writes each list once (seed 42) and never overwri
 
 | Dataset | Train (LoRA) | Validation (prompt tuning, model choice) | Test |
 |---|---|---|---|
-| VIST | – (not prepared yet) | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
+| VIST | `vist_train_1000` (one story per album) | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
 | VWP | `vwp_train_5265` | `vwp_train_dev200` | `vwp_val_791` |
 | AESOP | - | `aesop_train_dev200` | `aesop_test_991` |
 
@@ -165,6 +175,8 @@ research and teaching only). Never commit raw files or rendered panels.
 
 ```bash
 bash data/download_vist.sh                  # manual steps documented inside
+python data/extract_vist_train.py --archive <train_split.N.tar.gz>   # VIST train: once per part
+python data/extract_vist_train.py --finish  # after all 13 parts: vist_train_1000 + tables
 python data/download_vwp.py --split val     # CSV + shot images (needs the venv)
 python data/download_aesop.py               # v1.0 JSON + clean panel images (needs the venv)
 p13-prepare --config configs/e0_zeroshot.yaml --split val  --set "data.datasets=[vist,vwp]"
