@@ -6,6 +6,7 @@
     p13-eval     --config CFG --stories FILE [FILE ...] [--with-human]   metrics → scores CSV
     p13-eval     --config CFG --calibrate-groovist        GROOViST threshold per dataset
     p13-eval     --config CFG --calibrate-objects         object-check threshold per dataset
+    p13-eval     --config CFG --report [SCORES ...]       group values, differences and CIs
 
 Common flags: ``--set key.sub=value`` (repeatable) to override the config,
 ``--dry-run`` to print the resolved config and exit.
@@ -134,6 +135,11 @@ def _eval(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
 
         calibrate_objects(cfg)
         return
+    if args.report is not None:
+        from p13.eval.report import build_report
+
+        build_report(cfg, args.report or [cfg.run_dir / "scores.csv"])
+        return
     from p13.eval.metrics import evaluate
 
     if args.ignore_threshold_mismatch:
@@ -160,6 +166,14 @@ def eval_main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fix eval.obj_threshold per dataset on eval.calibration_subset and exit",
     )
+    what.add_argument(
+        "--report",
+        nargs="*",
+        type=Path,
+        metavar="SCORES",
+        help="summarise scores.csv files (default: the one in the run folder): group values, "
+        "paired differences and the decision rule, with bootstrap CIs",
+    )
     p.add_argument(
         "--with-human",
         action="store_true",
@@ -172,8 +186,7 @@ def eval_main(argv: list[str] | None = None) -> int:
         "settings differ from the calibration (loud warning)",
     )
     args = p.parse_args(argv)
-    calibrating = args.calibrate_groovist or args.calibrate_objects
-    if calibrating and (args.with_human or args.ignore_threshold_mismatch):
+    if args.stories is None and (args.with_human or args.ignore_threshold_mismatch):
         p.error("--with-human and --ignore-threshold-mismatch go with --stories")
     return _run(args, "eval", _eval)
 
