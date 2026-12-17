@@ -38,6 +38,10 @@ SIS = stories of images in sequence (our training target).
   as BARE `location` / `organization` words ("Minute Maid Park" -> `location location
   location`). `original_text` is read only to find which bare words hide a name (a real
   "location" stays); it is never written to the JSONL.
+- Photos are turned upright by their EXIF orientation tag (`images.upright_turn`): tag 3
+  always, tag 6 / 8 only if the photo is stored as landscape (many Flickr photos are already
+  upright but keep the old tag). `vist.KEEP_ORIENTATION` lists photos whose tag is wrong
+  (433031095). Rule and checks: #50.
 - Broken characters (UTF-8 read as cp1252, up to three times) are repaired: "café" gets its
   accent back, curly apostrophes become `'` (4 val, 9 test, 77 train sentences). One train
   story stays partly broken (6890, a character is lost in the source).

@@ -11,6 +11,7 @@ from p13.common.config import parse_config_dict
 from p13.common.jsonl import read_jsonl
 from p13.common.schema import StoryRecord
 from p13.common.subset import read_groups, read_ids
+from p13.data import vist
 from p13.data.vist import (
     DROP_REASONS,
     RawStory,
@@ -514,3 +515,31 @@ def test_prepare_fails_without_image_folder(tmp_path):
     with pytest.raises(FileNotFoundError, match="images first"):
         prepare(_cfg(tmp_path), "train")
     assert not (tmp_path / "processed").exists()
+
+
+def test_build_records_keeps_photos_with_a_known_wrong_tag(tmp_path, monkeypatch):
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    for pid in ("p1", "p2", "p3"):
+        exif = Image.Exif()
+        exif[0x0112] = 6  # quarter turn, on a landscape photo: normally turned upright
+        Image.new("RGB", (800, 400), "red").save(raw / f"{pid}.jpg", exif=exif)
+    monkeypatch.setattr(vist, "KEEP_ORIENTATION", frozenset({"p2"}))
+
+    (rec,), _ = build_records(
+        [_story("s1", ["p1", "p2", "p3"])],
+        split="val",
+        raw_image_dir=raw,
+        out_image_dir=out,
+        max_image_side=448,
+    )
+
+    sizes = []
+    for path in rec.images:
+        with Image.open(path) as im:
+            sizes.append(im.size)
+    assert sizes == [(224, 448), (448, 224), (224, 448)]
+
+
+def test_known_wrong_tag_list_has_the_cake_photo():
+    assert "433031095" in vist.KEEP_ORIENTATION
