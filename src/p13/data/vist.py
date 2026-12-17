@@ -15,7 +15,8 @@ Pipeline for :func:`prepare`:
    "Placeholders" below).
 2. Drop a whole sequence if any image is missing or broken (``images.is_valid_image``).
 3. Resize images to long side ≤ ``cfg.data.max_image_side`` (``images.resize_long_side``)
-   into ``data/images/vist/<split>/``.
+   into ``data/images/vist/<split>/``, turned upright by their EXIF tag
+   (``images.upright_turn``), except the photos in :data:`KEEP_ORIENTATION`.
 4. Rewrite placeholders ``[male]`` / ``[female]`` / ``[location]`` / ``[organization]``
    in the story (:func:`rewrite_story_placeholders`), then undo PTB tokenisation
    (``text.detokenize``: "does n't" -> "doesn't", "home ." -> "home.").
@@ -70,6 +71,14 @@ from p13.data.images import find_image, is_valid_image, resize_long_side
 from p13.data.text import detokenize
 
 log = logging.getLogger(__name__)
+
+# Photos whose EXIF tag is wrong although ``images.upright_turn`` would follow it. Found by
+# looking at every tagged photo of vist_val_dev200, vist_test_1010 and vist_train_1000 (#50).
+KEEP_ORIENTATION: frozenset[str] = frozenset(
+    {
+        "433031095",  # test: a cake on a table, stored upright with a stale quarter-turn tag
+    }
+)
 
 # Edit here if the team decides on different wording.
 PLACEHOLDERS: dict[str, str] = {
@@ -453,7 +462,7 @@ def build_records(
         images = []
         for pid, raw in zip(story.photo_ids, checks, strict=True):
             dst = out_image_dir / f"{pid}.jpg"
-            resize_long_side(raw, dst, max_side=max_image_side)
+            resize_long_side(raw, dst, max_side=max_image_side, upright=pid not in KEEP_ORIENTATION)
             images.append(dst.as_posix())
         records.append(
             StoryRecord(
