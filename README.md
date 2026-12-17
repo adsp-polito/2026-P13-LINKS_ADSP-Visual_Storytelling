@@ -9,7 +9,9 @@ the images – no invented names, dates, places or objects.
 **Approach.** Take Qwen3-VL-Instruct (2B / 4B / 8B), keep it **frozen**, and adapt it with
 parameter-efficient fine-tuning (LoRA / QLoRA) on human stories (SIS). Compare adapter OFF
 (zero-shot) vs adapter ON (fine-tuned) on fixed held-out sets of VIST, VWP and AESOP (id lists in
-`data/splits/`, see `data/README.md`). AESOP is an unseen domain: test only, never trained on.
+`data/splits/`, see `data/README.md`). AESOP is an unseen domain: test only, never trained on,
+and never used to choose prompts. Its only other use is calibration: `aesop_train_dev200` (human
+stories only) fixes the GROOViST and object-check thresholds for AESOP.
 
 | Step | What | Where |
 |---|---|---|
