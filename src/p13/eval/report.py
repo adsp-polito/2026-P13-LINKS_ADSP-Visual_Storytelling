@@ -8,7 +8,8 @@ A **system** is ``model + adapter + prompt_id``; a **group** is one system on on
 split. Datasets are pooled only in ``scores_combined.csv``, which is for choosing the prompt;
 every other file, and the decision rule, stays per dataset split.
 
-Up to four files go to ``cfg.run_dir``:
+Up to four files go to ``cfg.run_dir``, plus the PNGs of :mod:`p13.eval.figures` in
+``cfg.run_dir / "figures"`` when matplotlib is installed:
 
 * ``scores_summary.csv``: one row per group and metric with ``n`` (stories that have a score),
   ``n_missing`` (stories of the group without one), ``value`` and its CI. ``value`` is the mean
@@ -62,6 +63,7 @@ import numpy as np
 
 from p13.common.config import ExperimentConfig
 from p13.common.subset import data_dir, groups_path, read_groups
+from p13.eval import figures
 from p13.eval.metrics import GROUP_COLUMNS, HUMAN_MODEL, ID_COLUMNS, _write_csv
 
 log = logging.getLogger(__name__)
@@ -616,6 +618,11 @@ def build_report(cfg: ExperimentConfig, score_files: list[Path]) -> Path:
         _write_csv(combined_out, list(COMBINED_COLUMNS), combined)
     else:
         combined_out.unlink(missing_ok=True)
+    if figures.matplotlib_available():
+        drawn = figures.write_figures(cfg.run_dir / figures.FIGURES_DIR, summary, paired, combined)
+        log.info("wrote %d figures to %s", len(drawn), cfg.run_dir / figures.FIGURES_DIR)
+    else:
+        log.info("matplotlib is not installed: no figures (install the notebooks extra)")
     log.info(
         "wrote %d summary rows, %d paired rows, %d decision rows and %d combined rows to %s "
         "(%d resamples, %.0f%% CI, seed %d)",
