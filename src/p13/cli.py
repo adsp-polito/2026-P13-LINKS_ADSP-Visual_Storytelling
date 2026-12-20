@@ -7,6 +7,8 @@
     p13-eval     --config CFG --calibrate-groovist        GROOViST threshold per dataset
     p13-eval     --config CFG --calibrate-objects         object-check threshold per dataset
     p13-eval     --config CFG --report [SCORES ...]       group values, differences and CIs
+    p13-eval     --config CFG --human-check-export LEFT RIGHT   blinded rater pages
+    p13-eval     --config CFG --human-check-import SHEET [SHEET ...]   rater CSVs -> kappa, wins
 
 Common flags: ``--set key.sub=value`` (repeatable) to override the config,
 ``--dry-run`` to print the resolved config and exit.
@@ -140,6 +142,16 @@ def _eval(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
 
         build_report(cfg, args.report or [cfg.run_dir / "scores.csv"])
         return
+    if args.human_check_export is not None:
+        from p13.eval.human_check import export_human_check
+
+        export_human_check(cfg, *args.human_check_export)
+        return
+    if args.human_check_import is not None:
+        from p13.eval.human_check import import_human_check
+
+        import_human_check(cfg, args.human_check_import)
+        return
     from p13.eval.metrics import evaluate
 
     if args.ignore_threshold_mismatch:
@@ -173,6 +185,21 @@ def eval_main(argv: list[str] | None = None) -> int:
         metavar="SCORES",
         help="summarise scores.csv files (default: the one in the run folder): group values, "
         "paired differences and the decision rule, with bootstrap CIs",
+    )
+    what.add_argument(
+        "--human-check-export",
+        nargs=2,
+        type=Path,
+        metavar=("LEFT", "RIGHT"),
+        help="pair two systems' story files and write one blinded HTML page per rater to "
+        "<run_dir>/human_check/raters (the key goes to <run_dir>/human_check/private)",
+    )
+    what.add_argument(
+        "--human-check-import",
+        nargs="+",
+        type=Path,
+        metavar="SHEET",
+        help="rater CSV files or folders: unblind, Fleiss' kappa, majority verdicts and wins",
     )
     p.add_argument(
         "--with-human",
