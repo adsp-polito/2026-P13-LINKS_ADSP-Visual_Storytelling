@@ -11,6 +11,7 @@
     p13-eval     --config CFG --human-check-import SHEET [SHEET ...]   rater CSVs -> kappa, wins
     p13-eval     --config CFG --judge LEFT RIGHT          pairwise multimodal LLM judge
     p13-eval     --config CFG --judge-validate HUMAN_ITEMS   judge vs human check agreement
+    p13-eval     --config CFG --error-analysis [STORIES ...]   worst stories per failure type
 
 Common flags: ``--set key.sub=value`` (repeatable) to override the config,
 ``--dry-run`` to print the resolved config and exit.
@@ -164,6 +165,11 @@ def _eval(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
 
         judge_agreement(cfg, args.judge_validate)
         return
+    if args.error_analysis is not None:
+        from p13.eval.error_analysis import build_error_sheet
+
+        build_error_sheet(cfg, args.error_analysis)
+        return
     from p13.eval.metrics import evaluate
 
     if args.ignore_threshold_mismatch:
@@ -226,6 +232,14 @@ def eval_main(argv: list[str] | None = None) -> int:
         type=Path,
         metavar="HUMAN_ITEMS",
         help="compare <run_dir>/judge verdicts with human_check_items.csv: agreement, kappa",
+    )
+    what.add_argument(
+        "--error-analysis",
+        nargs="*",
+        type=Path,
+        metavar="STORIES",
+        help="pick the worst stories per failure type from the run folder's scores.csv and "
+        "per-item files into error_analysis.csv (story files add the text)",
     )
     p.add_argument(
         "--with-human",
