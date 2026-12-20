@@ -467,6 +467,17 @@ def test_dhm_norm_halves_the_grounding_gap_and_needs_all_three_gaps(tmp_path):
     assert float(row["value"]) == pytest.approx((s1 + 1.0) / 2)
 
 
+def test_dhm_norm_follows_the_last_gap_without_dhm(tmp_path):
+    cfg = _cfg(tmp_path)
+    rows = [_row(ZS, "s1", dhm_g=0.4, length=10, dhm_c=0.1, dhm_nr=0.0)]
+    metrics = ["dhm_g", "length", "dhm_c", "dhm_nr"]
+    summary = _read(
+        report.build_report(cfg, [_write_scores(cfg.run_dir / "scores.csv", rows, metrics)])
+    )
+    assert [r["metric"] for r in summary] == [*metrics, "dhm_norm"]
+    assert float(_pick(summary, metric="dhm_norm")["value"]) == pytest.approx(0.1)
+
+
 def test_dhm_norm_needs_the_gap_columns(tmp_path):
     cfg = _cfg(tmp_path)
     rows = [_row(ZS, "s1", dhm_g=0.4, dhm=0.4)]

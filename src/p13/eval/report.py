@@ -262,8 +262,8 @@ def add_dhm_norm(table: Table, metrics: list[str]) -> list[str]:
                 if all(gap in scores for gap in DHM_GAP_RANGES):
                     parts = [abs(scores[gap]) / top for gap, top in DHM_GAP_RANGES.items()]
                     scores[DHM_NORM] = sum(parts) / len(parts)
-    after = "dhm" if "dhm" in metrics else max(metrics.index(gap) for gap in DHM_GAP_RANGES)
-    at = metrics.index(after) + 1
+    anchors = ["dhm"] if "dhm" in metrics else list(DHM_GAP_RANGES)
+    at = max(metrics.index(name) for name in anchors) + 1
     return [*metrics[:at], DHM_NORM, *metrics[at:]]
 
 
