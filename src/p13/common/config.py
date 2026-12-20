@@ -187,6 +187,12 @@ class EvalSection:
     )
     judge_model: str = "Qwen/Qwen3-VL-32B-Instruct"
     judge_order_swap: bool = True
+    judge_use_api: bool = False
+    judge_api_base_url: str = ""
+    judge_api_key_env: str = "JUDGE_API_KEY"
+    judge_load_in_4bit: bool = True
+    judge_max_new_tokens: int = 400
+    judge_n: int = 0
     human_check_n: int = 40
     human_check_raters: int = 3
     bootstrap_samples: int = 1000
