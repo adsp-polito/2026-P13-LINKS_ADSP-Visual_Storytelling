@@ -5,9 +5,10 @@ and story), plus ``system_scores.csv`` next to each one if it exists. Nothing el
 except the group files (story id -> cluster), so no images or models are needed.
 
 A **system** is ``model + adapter + prompt_id``; a **group** is one system on one dataset
-split. Datasets are never pooled.
+split. Datasets are pooled only in ``scores_combined.csv``, which is for choosing the prompt;
+every other file, and the decision rule, stays per dataset split.
 
-Three files go to ``cfg.run_dir``:
+Up to four files go to ``cfg.run_dir``:
 
 * ``scores_summary.csv``: one row per group and metric with ``n`` (stories that have a score),
   ``n_missing`` (stories of the group without one), ``value`` and its CI. ``value`` is the mean
@@ -23,6 +24,18 @@ Three files go to ``cfg.run_dir``:
   (``groovist_raw`` and ``rovist_c`` CI above 0; ``halluc_ner_any`` and the pooled
   ``halluc_obj_share`` CI not entirely above 0) and ``adapter_wins``. Not written (and an old
   one removed) when there is no such pair.
+* ``scores_combined.csv``: one row per system scored on more than one dataset and metric, with
+  ``datasets`` (the dataset splits pooled, e.g. ``vist/val+vwp/train``), ``n``, ``n_missing``
+  and ``value`` over all their stories together: the mean over every scored story (so each
+  dataset weighs by its number of scored stories), and for ``halluc_obj_share`` the pooled share.
+  No CI. A system with two splits of one dataset gets no row (a warning says so). Not written
+  (and an old one removed) when no system has more than one dataset.
+
+``dhm_norm`` is added to the per-story scores whenever ``scores.csv`` has ``dhm_g``, ``dhm_c`` and
+``dhm_nr``: the mean of the three absolute gaps, each divided by the largest gap its metric allows
+(2 for GROOViST, which lies in (-1, 1); 1 for RoViST-C and RoViST-NR, in [0, 1]), so every part is
+in [0, 1] and weighs the same. ``dhm`` stays the paper's unnormalised number. A story without all
+three gaps gets no ``dhm_norm``.
 
 CIs are percentile intervals (``eval.ci_level``) of a cluster bootstrap with
 ``eval.bootstrap_samples`` resamples and ``experiment.seed``: whole clusters are resampled, the
@@ -59,6 +72,7 @@ Estimate: TypeAlias = tuple[float, float, float]
 SUMMARY_FILE = "scores_summary.csv"
 PAIRED_FILE = "scores_paired.csv"
 DECISION_FILE = "scores_decision.csv"
+COMBINED_FILE = "scores_combined.csv"
 SYSTEM_SCORES_FILE = "system_scores.csv"
 
 POOLED_METRIC = "halluc_obj_share"
@@ -67,6 +81,8 @@ MUST_IMPROVE = ("groovist_raw", "rovist_c")
 MUST_NOT_WORSEN = ("halluc_ner_any", POOLED_METRIC)
 ALSO_REPORTED = ("length",)
 SINGLETON_DATASETS = ("vist",)
+DHM_NORM = "dhm_norm"
+DHM_GAP_RANGES = {"dhm_g": 2.0, "dhm_c": 1.0, "dhm_nr": 1.0}
 
 SYSTEM_COLUMNS = ("model", "adapter", "prompt_id")
 SUMMARY_COLUMNS = (
@@ -79,6 +95,14 @@ SUMMARY_COLUMNS = (
     "value",
     "ci_low",
     "ci_high",
+)
+COMBINED_COLUMNS = (
+    *SYSTEM_COLUMNS,
+    "datasets",
+    "metric",
+    "n",
+    "n_missing",
+    "value",
 )
 PAIRED_COLUMNS = (
     "dataset",
@@ -222,6 +246,25 @@ def read_scores(score_files: Sequence[Path]) -> tuple[Table, list[str]]:
                     name: _number(row[name], path, name) for name in names if row[name] != ""
                 }
     return table, list(metrics)
+
+
+def add_dhm_norm(table: Table, metrics: list[str]) -> list[str]:
+    """Add ``dhm_norm`` to every story that has all three ``dhm`` gaps; return the metric list.
+
+    Nothing changes when a gap column is missing or ``dhm_norm`` is already in the files. The
+    new metric goes right after ``dhm`` (or after the last gap when ``dhm`` is not there).
+    """
+    if DHM_NORM in metrics or any(gap not in metrics for gap in DHM_GAP_RANGES):
+        return metrics
+    for systems in table.values():
+        for stories in systems.values():
+            for scores in stories.values():
+                if all(gap in scores for gap in DHM_GAP_RANGES):
+                    parts = [abs(scores[gap]) / top for gap, top in DHM_GAP_RANGES.items()]
+                    scores[DHM_NORM] = sum(parts) / len(parts)
+    after = "dhm" if "dhm" in metrics else max(metrics.index(gap) for gap in DHM_GAP_RANGES)
+    at = metrics.index(after) + 1
+    return [*metrics[:at], DHM_NORM, *metrics[at:]]
 
 
 def _number(cell: str, path: Path, column: str) -> float:
@@ -408,6 +451,67 @@ def paired_rows(
     return rows
 
 
+def combined_rows(table: Table, metrics: Sequence[str]) -> list[dict[str, object]]:
+    """Every metric of every system scored on more than one dataset, over all its stories.
+
+    The value pools the stories of all the system's dataset splits as in :func:`summary_rows`
+    (mean over scored stories, pooled share for ``halluc_obj_share``), with no CI. A system with
+    two splits of one dataset is skipped with a warning, and a warning is logged when the model
+    systems were not all scored on the same datasets.
+    """
+    splits_of: dict[System, list[Split]] = {}
+    for split_key in sorted(table):
+        for system in table[split_key]:
+            splits_of.setdefault(system, []).append(split_key)
+    rows: list[dict[str, object]] = []
+    covered: set[str] = set()
+    for system in sorted(splits_of, key=_order):
+        splits = splits_of[system]
+        if len(splits) < 2:
+            continue
+        names = [dataset for dataset, _ in splits]
+        label = "+".join(f"{dataset}/{split}" for dataset, split in splits)
+        if len(set(names)) < len(names):
+            log.warning(
+                "no combined row for %s: it is scored on two splits of one dataset (%s)",
+                system_label(system),
+                label,
+            )
+            continue
+        if system[0] != HUMAN_MODEL:
+            covered.add(label)
+        head = dict(zip(SYSTEM_COLUMNS, system, strict=True))
+        for metric in metrics:
+            num = den = 0.0
+            n = missing = 0
+            for split_key in splits:
+                stories = table[split_key][system]
+                ids = scored_ids(stories, metric)
+                n += len(ids)
+                missing += len(stories) - len(ids)
+                if ids:
+                    part_num, part_den = _columns(stories, metric, ids)
+                    num += float(part_num.sum())
+                    den += float(part_den.sum())
+            row: dict[str, object] = {
+                **head,
+                "datasets": label,
+                "metric": metric,
+                "n": n,
+                "n_missing": missing,
+            }
+            if n:
+                row["value"] = num / den
+            rows.append(row)
+    if len(covered) > 1:
+        log.warning(
+            "combined values come from different datasets (%s): compare only systems with the "
+            "same datasets",
+            ", ".join(sorted(covered)),
+        )
+    return rows
+
+
 def decision_columns() -> list[str]:
     shown = [*MUST_IMPROVE, *MUST_NOT_WORSEN, *ALSO_REPORTED]
     return [
@@ -467,7 +571,8 @@ def decision_rows(paired: list[dict[str, object]]) -> list[dict[str, object]]:
 
 
 def build_report(cfg: ExperimentConfig, score_files: list[Path]) -> Path:
-    """Write the summary, paired and decision files to ``cfg.run_dir``; return the summary path."""
+    """Write the summary, paired, decision and combined files to ``cfg.run_dir``; return the
+    summary path."""
     if not 0.0 < cfg.eval.ci_level < 1.0:
         raise ValueError(f"eval.ci_level must be between 0 and 1, got {cfg.eval.ci_level}")
     if cfg.eval.bootstrap_samples < 1:
@@ -475,6 +580,7 @@ def build_report(cfg: ExperimentConfig, score_files: list[Path]) -> Path:
     table, metrics = read_scores(score_files)
     if not table:
         raise ValueError(f"no scored stories in {[str(p) for p in score_files]}")
+    metrics = add_dhm_norm(table, metrics)
     clusters = {
         (dataset, split): load_clusters(
             cfg, dataset, split, {i for stories in systems.values() for i in stories}
@@ -484,6 +590,7 @@ def build_report(cfg: ExperimentConfig, score_files: list[Path]) -> Path:
     summary = summary_rows(cfg, table, metrics, read_system_scores(score_files), clusters)
     paired = paired_rows(cfg, table, metrics, clusters)
     decisions = decision_rows(paired)
+    combined = combined_rows(table, metrics)
 
     out = cfg.run_dir / SUMMARY_FILE
     _write_csv(out, list(SUMMARY_COLUMNS), summary)
@@ -493,12 +600,18 @@ def build_report(cfg: ExperimentConfig, score_files: list[Path]) -> Path:
         _write_csv(decision_out, decision_columns(), decisions)
     else:
         decision_out.unlink(missing_ok=True)
+    combined_out = cfg.run_dir / COMBINED_FILE
+    if combined:
+        _write_csv(combined_out, list(COMBINED_COLUMNS), combined)
+    else:
+        combined_out.unlink(missing_ok=True)
     log.info(
-        "wrote %d summary rows, %d paired rows and %d decision rows to %s (%d resamples, "
-        "%.0f%% CI, seed %d)",
+        "wrote %d summary rows, %d paired rows, %d decision rows and %d combined rows to %s "
+        "(%d resamples, %.0f%% CI, seed %d)",
         len(summary),
         len(paired),
         len(decisions),
+        len(combined),
         cfg.run_dir,
         cfg.eval.bootstrap_samples,
         100 * cfg.eval.ci_level,
