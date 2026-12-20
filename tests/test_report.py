@@ -119,7 +119,15 @@ def test_ratio_ci_pools_instead_of_averaging_shares():
     assert 0.0 <= low <= value <= high <= 1.0
 
 
-def _two_system_scores(tmp_path, ft_gain=0.2):
+ZS_GAPS = {"dhm_g": 0.3, "dhm_c": -0.2, "dhm_nr": 0.05}
+FT_GAPS = {"dhm_g": 0.1, "dhm_c": -0.1, "dhm_nr": 0.02}
+
+
+def _norm(gaps):
+    return (abs(gaps["dhm_g"]) / 2 + abs(gaps["dhm_c"]) + abs(gaps["dhm_nr"])) / 3
+
+
+def _two_system_scores(tmp_path, ft_gain=0.2, ft_gaps=FT_GAPS):
     rows = []
     for k in range(20):
         story = f"s{k:02d}"
@@ -134,6 +142,7 @@ def _two_system_scores(tmp_path, ft_gain=0.2):
                 halluc_obj_share=0.5,
                 n_objects=4,
                 length=80 + k,
+                **ZS_GAPS,
             )
         )
         rows.append(
@@ -146,6 +155,7 @@ def _two_system_scores(tmp_path, ft_gain=0.2):
                 halluc_obj_share=0.25,
                 n_objects=4,
                 length=60 + k,
+                **ft_gaps,
             )
         )
         rows.append(_row(HUMAN, story, groovist_raw=base, rovist_c=0.8, length=50))
@@ -156,6 +166,9 @@ def _two_system_scores(tmp_path, ft_gain=0.2):
         "halluc_obj_share",
         "n_objects",
         "length",
+        "dhm_g",
+        "dhm_c",
+        "dhm_nr",
     ]
     return _write_scores(_cfg(tmp_path).run_dir / "scores.csv", rows, metrics)
 
@@ -189,34 +202,65 @@ def test_report_writes_summary_pairs_and_decision(tmp_path, caplog):
     (decision,) = _read(cfg.run_dir / report.DECISION_FILE)
     assert list(decision) == report.decision_columns()
     assert (decision["model"], decision["adapter"], decision["prompt_id"]) == FT
+    assert float(decision["zs_dhm_norm"]) == pytest.approx(_norm(ZS_GAPS))
+    assert float(decision["ft_dhm_norm"]) == pytest.approx(_norm(FT_GAPS))
+    assert float(decision["dhm_norm_diff"]) == pytest.approx(_norm(FT_GAPS) - _norm(ZS_GAPS))
     assert float(decision["rovist_c_ci_low"]) == pytest.approx(0.1)
     assert float(decision["halluc_obj_share_diff"]) == pytest.approx(-0.25)
     assert float(decision["length_diff"]) == pytest.approx(-20.0)
-    assert [decision[f"{m}_ok"] for m in (*report.MUST_IMPROVE, *report.MUST_NOT_WORSEN)] == [
-        "True"
-    ] * 4
+    assert decision["dhm_diff"] == ""
+    assert not any(column.endswith("_ok") for column in decision)
     assert decision["adapter_wins"] == "True"
 
 
-def test_adapter_does_not_win_without_a_clear_gain_or_with_more_hallucination(tmp_path):
+@pytest.mark.parametrize(
+    ("ft_gaps", "wins"),
+    [
+        ({"dhm_g": 0.6, "dhm_c": -0.2, "dhm_nr": 0.05}, "False"),
+        (ZS_GAPS, "False"),
+        ({"dhm_g": -0.29, "dhm_c": 0.2, "dhm_nr": -0.05}, "True"),
+    ],
+)
+def test_adapter_wins_only_with_a_lower_dhm_norm(tmp_path, ft_gaps, wins):
     cfg = _cfg(tmp_path)
-    rng = np.random.default_rng(1)
+    report.build_report(cfg, [_two_system_scores(tmp_path, ft_gaps=ft_gaps)])
+    (decision,) = _read(cfg.run_dir / report.DECISION_FILE)
+    assert decision["adapter_wins"] == wins
+
+
+def test_hallucination_is_reported_but_does_not_decide(tmp_path):
+    cfg = _cfg(tmp_path)
     rows = []
-    for k in range(40):
+    for k in range(20):
         story = f"s{k:02d}"
-        noise = float(rng.normal(0.0, 0.3))
-        rows.append(_row(ZS, story, groovist_raw=1.0, rovist_c=0.5, halluc_ner_any=0))
-        rows.append(_row(FT, story, groovist_raw=1.0 + noise, rovist_c=0.6, halluc_ner_any=1))
+        rows.append(_row(ZS, story, halluc_ner_any=0, **ZS_GAPS))
+        rows.append(_row(FT, story, halluc_ner_any=1, **FT_GAPS))
     scores = _write_scores(
-        cfg.run_dir / "scores.csv", rows, ["groovist_raw", "rovist_c", "halluc_ner_any"]
+        cfg.run_dir / "scores.csv", rows, ["halluc_ner_any", "dhm_g", "dhm_c", "dhm_nr"]
     )
     report.build_report(cfg, [scores])
     (decision,) = _read(cfg.run_dir / report.DECISION_FILE)
-    assert decision["groovist_raw_ok"] == "False"
-    assert decision["rovist_c_ok"] == "True"
-    assert decision["halluc_ner_any_ok"] == "False"
-    assert decision["halluc_obj_share_ok"] == ""
+    assert float(decision["halluc_ner_any_diff"]) == pytest.approx(1.0)
+    assert decision["adapter_wins"] == "True"
+
+
+def test_adapter_without_a_paired_dhm_norm_gets_no_decision(tmp_path, caplog):
+    cfg = _cfg(tmp_path)
+    rows = []
+    for k in range(10):
+        story = f"s{k:02d}"
+        rows.append(_row(ZS, story, groovist_raw=1.0, rovist_c=0.5, halluc_ner_any=0))
+        rows.append(_row(FT, story, groovist_raw=1.5, rovist_c=0.9, halluc_ner_any=0))
+    scores = _write_scores(
+        cfg.run_dir / "scores.csv", rows, ["groovist_raw", "rovist_c", "halluc_ner_any"]
+    )
+    with caplog.at_level(logging.WARNING):
+        report.build_report(cfg, [scores])
+    (decision,) = _read(cfg.run_dir / report.DECISION_FILE)
+    assert float(decision["rovist_c_diff"]) == pytest.approx(0.4)
+    assert (decision["zs_dhm_norm"], decision["ft_dhm_norm"]) == ("", "")
     assert decision["adapter_wins"] == ""
+    assert "dhm_norm has no paired score" in caplog.text
 
 
 def test_pairs_use_only_ids_scored_in_both_systems(tmp_path):

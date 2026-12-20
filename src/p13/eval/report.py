@@ -20,10 +20,13 @@ Up to four files go to ``cfg.run_dir``:
   systems, with its CI, and how many scored ids of each system were dropped. System ``a`` is
   the zero-shot one when exactly one of the two has an adapter.
 * ``scores_decision.csv``: one row per fine-tuned system that has a zero-shot system with the
-  same model and prompt on the same dataset split, with the three parts of the decision rule
-  (``groovist_raw`` and ``rovist_c`` CI above 0; ``halluc_ner_any`` and the pooled
-  ``halluc_obj_share`` CI not entirely above 0) and ``adapter_wins``. Not written (and an old
-  one removed) when there is no such pair.
+  same model and prompt on the same dataset split. The decision is dHM-based: the adapter wins
+  when its paired ``dhm_norm`` (``ft_dhm_norm``, on the ids scored in both systems) is lower
+  than the zero-shot one (``zs_dhm_norm``), on the point estimate, with no CI test; a tie does
+  not win. ``adapter_wins`` is empty (with a warning) when ``dhm_norm`` has no paired score.
+  The ``diff``, ``ci_low`` and ``ci_high`` of :data:`DECISION_REPORTED` (``dhm*``, grounding,
+  coherence, hallucination and length) are copied for reporting only and do not decide. Not
+  written (and an old one removed) when there is no such pair.
 * ``scores_combined.csv``: one row per system scored on more than one dataset and metric, with
   ``datasets`` (the dataset splits pooled, e.g. ``vist/val+vwp/train``), ``n``, ``n_missing``
   and ``value`` over all their stories together: the mean over every scored story (so each
@@ -77,12 +80,22 @@ SYSTEM_SCORES_FILE = "system_scores.csv"
 
 POOLED_METRIC = "halluc_obj_share"
 POOL_WEIGHT = "n_objects"
-MUST_IMPROVE = ("groovist_raw", "rovist_c")
-MUST_NOT_WORSEN = ("halluc_ner_any", POOLED_METRIC)
-ALSO_REPORTED = ("length",)
 SINGLETON_DATASETS = ("vist",)
 DHM_NORM = "dhm_norm"
 DHM_GAP_RANGES = {"dhm_g": 2.0, "dhm_c": 1.0, "dhm_nr": 1.0}
+DECISION_METRIC = DHM_NORM
+DECISION_REPORTED = (
+    DHM_NORM,
+    "dhm",
+    "dhm_g",
+    "dhm_c",
+    "dhm_nr",
+    "groovist_raw",
+    "rovist_c",
+    "halluc_ner_any",
+    POOLED_METRIC,
+    "length",
+)
 
 SYSTEM_COLUMNS = ("model", "adapter", "prompt_id")
 SUMMARY_COLUMNS = (
@@ -513,23 +526,23 @@ def combined_rows(table: Table, metrics: Sequence[str]) -> list[dict[str, object
 
 
 def decision_columns() -> list[str]:
-    shown = [*MUST_IMPROVE, *MUST_NOT_WORSEN, *ALSO_REPORTED]
     return [
         "dataset",
         "split",
         *SYSTEM_COLUMNS,
-        *(f"{m}_{part}" for m in shown for part in ("diff", "ci_low", "ci_high")),
-        *(f"{m}_ok" for m in (*MUST_IMPROVE, *MUST_NOT_WORSEN)),
+        f"zs_{DECISION_METRIC}",
+        f"ft_{DECISION_METRIC}",
         "adapter_wins",
+        *(f"{m}_{part}" for m in DECISION_REPORTED for part in ("diff", "ci_low", "ci_high")),
     ]
 
 
 def decision_rows(paired: list[dict[str, object]]) -> list[dict[str, object]]:
-    """The decision rule for every fine-tuned system against its zero-shot twin (same model and
+    """The decision for every fine-tuned system against its zero-shot twin (same model and
     prompt, no adapter), from the rows of :func:`paired_rows`.
 
-    A part of the rule whose metric has no paired score is left empty, and so is
-    ``adapter_wins``.
+    The adapter wins when its paired :data:`DECISION_METRIC` value is lower than the zero-shot
+    one. Without a paired score for that metric, ``adapter_wins`` is left empty.
     """
     by_pair: dict[tuple[object, ...], dict[str, dict[str, object]]] = {}
     for row in paired:
@@ -545,27 +558,25 @@ def decision_rows(paired: list[dict[str, object]]) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for key, by_metric in by_pair.items():
         out = dict(zip(("dataset", "split", *SYSTEM_COLUMNS), key, strict=True))
-        checks: list[object] = []
-        for metric in (*MUST_IMPROVE, *MUST_NOT_WORSEN, *ALSO_REPORTED):
+        for metric in DECISION_REPORTED:
             row = by_metric.get(metric, {})
             for part in ("diff", "ci_low", "ci_high"):
                 out[f"{metric}_{part}"] = row.get(part, "")
-            if metric in ALSO_REPORTED:
-                continue
-            low = row.get("ci_low")
-            ok: object = "" if low is None else (low > 0 if metric in MUST_IMPROVE else low <= 0)
-            out[f"{metric}_ok"] = ok
-            checks.append(ok)
-        if "" in checks:
+        decider = by_metric.get(DECISION_METRIC, {})
+        zs_value, ft_value = decider.get("a_value"), decider.get("b_value")
+        out[f"zs_{DECISION_METRIC}"] = "" if zs_value is None else zs_value
+        out[f"ft_{DECISION_METRIC}"] = "" if ft_value is None else ft_value
+        if zs_value is None or ft_value is None:
             out["adapter_wins"] = ""
             log.warning(
-                "no decision for %s on %s %s: a metric of the rule has no paired score",
+                "no decision for %s on %s %s: %s has no paired score",
                 system_label(key[2:]),
                 key[0],
                 key[1],
+                DECISION_METRIC,
             )
         else:
-            out["adapter_wins"] = all(checks)
+            out["adapter_wins"] = float(ft_value) < float(zs_value)
         rows.append(out)
     return rows
 
