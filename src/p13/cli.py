@@ -9,6 +9,8 @@
     p13-eval     --config CFG --report [SCORES ...]       group values, differences and CIs
     p13-eval     --config CFG --human-check-export LEFT RIGHT   blinded rater pages
     p13-eval     --config CFG --human-check-import SHEET [SHEET ...]   rater CSVs -> kappa, wins
+    p13-eval     --config CFG --judge LEFT RIGHT          pairwise multimodal LLM judge
+    p13-eval     --config CFG --judge-validate HUMAN_ITEMS   judge vs human check agreement
 
 Common flags: ``--set key.sub=value`` (repeatable) to override the config,
 ``--dry-run`` to print the resolved config and exit.
@@ -152,6 +154,16 @@ def _eval(cfg: ExperimentConfig, args: argparse.Namespace) -> None:
 
         import_human_check(cfg, args.human_check_import)
         return
+    if args.judge is not None:
+        from p13.eval.judge import judge_pairs
+
+        judge_pairs(cfg, *args.judge)
+        return
+    if args.judge_validate is not None:
+        from p13.eval.judge import judge_agreement
+
+        judge_agreement(cfg, args.judge_validate)
+        return
     from p13.eval.metrics import evaluate
 
     if args.ignore_threshold_mismatch:
@@ -200,6 +212,20 @@ def eval_main(argv: list[str] | None = None) -> int:
         type=Path,
         metavar="SHEET",
         help="rater CSV files or folders: unblind, Fleiss' kappa, majority verdicts and wins",
+    )
+    what.add_argument(
+        "--judge",
+        nargs=2,
+        type=Path,
+        metavar=("LEFT", "RIGHT"),
+        help="judge two systems' story files pairwise with the multimodal LLM judge "
+        "(eval.judge_*), written to <run_dir>/judge",
+    )
+    what.add_argument(
+        "--judge-validate",
+        type=Path,
+        metavar="HUMAN_ITEMS",
+        help="compare <run_dir>/judge verdicts with human_check_items.csv: agreement, kappa",
     )
     p.add_argument(
         "--with-human",
