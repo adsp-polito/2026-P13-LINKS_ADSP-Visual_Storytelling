@@ -349,7 +349,7 @@ def test_group_file_is_read_from_the_bundle_folder(tmp_path):
     assert float(_pick(summary, metric="length")["value"]) == 10.0
 
 
-def test_datasets_are_never_pooled(tmp_path):
+def test_summary_keeps_datasets_apart(tmp_path):
     cfg = _cfg(tmp_path)
     write_groups(groups_path(tmp_path / "processed", "vwp", "train"), {"s1": "sceneA"})
     rows = [
@@ -361,6 +361,132 @@ def test_datasets_are_never_pooled(tmp_path):
     )
     assert float(_pick(summary, dataset="vist", metric="length")["value"]) == 10.0
     assert float(_pick(summary, dataset="vwp", metric="length")["value"]) == 90.0
+
+
+def _two_dataset_scores(tmp_path, cfg):
+    write_groups(groups_path(tmp_path / "processed", "vwp", "train"), {"v1": "sceneA"})
+    p2 = (MODEL, "", "P2")
+    rows = [
+        _row(ZS, "s1", dhm=0.2, halluc_obj_share=0.5, n_objects=2),
+        _row(ZS, "s2", dhm="", halluc_obj_share="", n_objects=0),
+        _row(ZS, "v1", dataset="vwp", split="train", dhm=0.5, halluc_obj_share=0.25, n_objects=4),
+        _row(p2, "s1", dhm=0.1, halluc_obj_share=0.0, n_objects=3),
+        _row(p2, "s2", dhm=0.3, halluc_obj_share=0.0, n_objects=1),
+        _row(p2, "v1", dataset="vwp", split="train", dhm=0.2, halluc_obj_share=0.5, n_objects=2),
+        _row(HUMAN, "s1", dhm="", halluc_obj_share=0.0, n_objects=1),
+        _row(HUMAN, "s2", dhm="", halluc_obj_share=0.0, n_objects=1),
+        _row(HUMAN, "v1", dataset="vwp", split="train", dhm="", halluc_obj_share=1.0, n_objects=2),
+    ]
+    metrics = ["dhm", "halluc_obj_share", "n_objects"]
+    return _write_scores(cfg.run_dir / "scores.csv", rows, metrics)
+
+
+def test_combined_pools_the_stories_of_every_dataset(tmp_path):
+    cfg = _cfg(tmp_path)
+    report.build_report(cfg, [_two_dataset_scores(tmp_path, cfg)])
+    combined = _read(cfg.run_dir / report.COMBINED_FILE)
+    assert list(combined[0]) == list(report.COMBINED_COLUMNS)
+    assert {r["datasets"] for r in combined} == {"vist/val+vwp/train"}
+
+    zs = _pick(combined, prompt_id="P1", metric="dhm")
+    assert (zs["n"], zs["n_missing"]) == ("2", "1")
+    assert float(zs["value"]) == pytest.approx((0.2 + 0.5) / 2)
+    p2 = _pick(combined, prompt_id="P2", metric="dhm")
+    assert (p2["n"], p2["n_missing"]) == ("3", "0")
+    assert float(p2["value"]) == pytest.approx((0.1 + 0.3 + 0.2) / 3)
+
+    share = _pick(combined, prompt_id="P1", metric="halluc_obj_share")
+    assert float(share["value"]) == pytest.approx((0.5 * 2 + 0.25 * 4) / (2 + 4))
+    human = _pick(combined, model="human", metric="dhm")
+    assert (human["n"], human["n_missing"], human["value"]) == ("0", "3", "")
+    assert float(_pick(combined, model="human", metric="halluc_obj_share")["value"]) == (
+        pytest.approx(2.0 / 4)
+    )
+
+    summary = _read(cfg.run_dir / report.SUMMARY_FILE)
+    vist = _pick(summary, dataset="vist", prompt_id="P1", metric="dhm")
+    assert float(vist["value"]) == pytest.approx(0.2)
+
+
+def test_combined_is_not_written_for_one_dataset(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.run_dir.mkdir(parents=True)
+    (cfg.run_dir / report.COMBINED_FILE).write_text("old\n", encoding="utf-8")
+    scores = _write_scores(cfg.run_dir / "scores.csv", [_row(ZS, "s1", length=10)], ["length"])
+    report.build_report(cfg, [scores])
+    assert not (cfg.run_dir / report.COMBINED_FILE).exists()
+
+
+def test_combined_skips_two_splits_of_one_dataset(tmp_path, caplog):
+    cfg = _cfg(tmp_path)
+    rows = [_row(ZS, "s1", length=10.0), _row(ZS, "t1", split="test", length=30.0)]
+    scores = _write_scores(cfg.run_dir / "scores.csv", rows, ["length"])
+    with caplog.at_level(logging.WARNING):
+        report.build_report(cfg, [scores])
+    assert "two splits of one dataset (vist/test+vist/val)" in caplog.text
+    assert not (cfg.run_dir / report.COMBINED_FILE).exists()
+
+
+def test_combined_warns_when_systems_cover_different_datasets(tmp_path, caplog):
+    cfg = _cfg(tmp_path)
+    write_groups(groups_path(tmp_path / "processed", "vwp", "train"), {"v1": "sceneA"})
+    write_groups(groups_path(tmp_path / "processed", "aesop", "train"), {"a1": "panelsA"})
+    p2 = (MODEL, "", "P2")
+    rows = [
+        _row(ZS, "s1", length=10.0),
+        _row(ZS, "v1", dataset="vwp", split="train", length=20.0),
+        _row(p2, "s1", length=10.0),
+        _row(p2, "a1", dataset="aesop", split="train", length=20.0),
+    ]
+    scores = _write_scores(cfg.run_dir / "scores.csv", rows, ["length"])
+    with caplog.at_level(logging.WARNING):
+        report.build_report(cfg, [scores])
+    assert "combined values come from different datasets" in caplog.text
+    combined = _read(cfg.run_dir / report.COMBINED_FILE)
+    assert {(r["prompt_id"], r["datasets"]) for r in combined} == {
+        ("P1", "vist/val+vwp/train"),
+        ("P2", "aesop/train+vist/val"),
+    }
+
+
+def test_dhm_norm_halves_the_grounding_gap_and_needs_all_three_gaps(tmp_path):
+    cfg = _cfg(tmp_path)
+    rows = [
+        _row(ZS, "s1", dhm_g=-0.4, dhm_c=0.3, dhm_nr=-0.06, dhm=0.2533),
+        _row(ZS, "s2", dhm_g=2.0, dhm_c=-1.0, dhm_nr=1.0, dhm=4.0 / 3),
+        _row(ZS, "s3", dhm_g=0.1, dhm_c="", dhm_nr=0.0, dhm=""),
+    ]
+    metrics = ["dhm_g", "dhm_c", "dhm_nr", "dhm", "length"]
+    summary = _read(
+        report.build_report(cfg, [_write_scores(cfg.run_dir / "scores.csv", rows, metrics)])
+    )
+    assert [r["metric"] for r in summary] == [*metrics[:4], "dhm_norm", "length"]
+    row = _pick(summary, metric="dhm_norm")
+    assert (row["n"], row["n_missing"]) == ("2", "1")
+    s1 = (0.4 / 2 + 0.3 + 0.06) / 3
+    assert float(row["value"]) == pytest.approx((s1 + 1.0) / 2)
+
+
+def test_dhm_norm_follows_the_last_gap_without_dhm(tmp_path):
+    cfg = _cfg(tmp_path)
+    rows = [_row(ZS, "s1", dhm_g=0.4, length=10, dhm_c=0.1, dhm_nr=0.0)]
+    metrics = ["dhm_g", "length", "dhm_c", "dhm_nr"]
+    summary = _read(
+        report.build_report(cfg, [_write_scores(cfg.run_dir / "scores.csv", rows, metrics)])
+    )
+    assert [r["metric"] for r in summary] == [*metrics, "dhm_norm"]
+    assert float(_pick(summary, metric="dhm_norm")["value"]) == pytest.approx(0.1)
+
+
+def test_dhm_norm_needs_the_gap_columns(tmp_path):
+    cfg = _cfg(tmp_path)
+    rows = [_row(ZS, "s1", dhm_g=0.4, dhm=0.4)]
+    summary = _read(
+        report.build_report(
+            cfg, [_write_scores(cfg.run_dir / "scores.csv", rows, ["dhm_g", "dhm"])]
+        )
+    )
+    assert [r["metric"] for r in summary] == ["dhm_g", "dhm"]
 
 
 def test_score_files_are_joined_and_checked(tmp_path):
