@@ -685,6 +685,24 @@ def test_prepare_train_refuses_a_dev_list_that_shares_a_movie_with_train(tmp_pat
     assert [p.name for p in (tmp_path / "splits").iterdir()] == ["vwp_train_dev2.txt"]
 
 
+def test_prepare_train_keeps_a_smaller_sample_of_the_train_list(tmp_path):
+    _write_split(tmp_path, "train", extra=_more_train_movies())
+    _write_val_csv(tmp_path, [50, 51, 52], movie="tt0000003")
+    cfg = _cfg(tmp_path)
+    prepare(cfg, "train")
+    dev, train = _train_lists(tmp_path / "splits")
+    sample = tmp_path / "splits" / "vwp_train_1.txt"
+    sample.write_text(f"{train[0]}\n", encoding="utf-8")
+    first = _texts(tmp_path / "splits")
+
+    prepare(cfg, "train")
+    assert _texts(tmp_path / "splits") == first
+
+    sample.write_text(f"{dev[0]}\n", encoding="utf-8")  # a validation story
+    with pytest.raises(RuntimeError, match=r"vwp_train_1\.txt has 1 stories that are not in"):
+        prepare(cfg, "train")
+
+
 def test_prepare_train_fails_with_only_one_train_movie(tmp_path):
     _write_split(tmp_path, "train")  # every story is from tt0000001
     _write_val_csv(tmp_path, [50, 51, 52])

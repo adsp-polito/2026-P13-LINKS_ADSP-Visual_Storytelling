@@ -15,6 +15,7 @@ import logging
 import random
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from pathlib import Path
 
 from p13.common.subset import read_ids, subset_file, write_ids
@@ -102,14 +103,16 @@ def ensure_count_list(
     ids: list[str],
     built: set[str],
     drops: dict[str, int],
+    samples: Collection[str] = (),
 ) -> None:
     """The final list named by its size (``vist_test_1010``, ``vwp_val_791``).
 
     An existing size-named list is kept and checked, never replaced by one with another
     size; ``<dataset>_<split>_<len(ids)>.txt`` is written only if none exists yet. Raises if
     there are several size-named lists, because then it is unclear which one is the test set.
+    ``samples`` names lists to leave out here (a smaller sample of the train list).
     """
-    sized = count_lists(splits_dir, dataset, split)
+    sized = [p for p in count_lists(splits_dir, dataset, split) if p.name not in samples]
     if len(sized) > 1:
         raise RuntimeError(
             f"several size-named lists for {dataset} {split}: {[p.name for p in sized]}; "

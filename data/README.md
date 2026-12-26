@@ -95,6 +95,9 @@ SIS = stories of images in sequence (our training target).
     in val (whole movies, picked with seed 42 until they hold 200 scenes).
   - train = `vwp_train_5265`: every kept story of the other 89 train movies that are not in
     val. Train stories of the 38 val movies stay in `vwp_train.jsonl` but are in no list.
+  - smaller train sample = `vwp_train_1000` (`choose_vwp_train.py`, seed 42): 1,000 stories of
+    `vwp_train_5265`, one per scene, all 89 movies; only the movies with the most scenes lose
+    some. Same size as `vist_train_1000`, for the VIST + VWP LoRA run.
 
 ## Id lists and groups
 
@@ -105,7 +108,7 @@ the E0 configs). `p13-prepare` writes each list once (seed 42) and never overwri
 | Dataset | Train (LoRA) | Validation (prompt tuning, model choice) | Test |
 |---|---|---|---|
 | VIST | `vist_train_1000` (one story per album) | `vist_val_dev200` (one story per album) | `vist_test_1010` (one story per album) |
-| VWP | `vwp_train_5265` | `vwp_train_dev200` | `vwp_val_791` |
+| VWP | `vwp_train_5265`; sample `vwp_train_1000` (one story per scene) | `vwp_train_dev200` | `vwp_val_791` |
 | AESOP | - | `aesop_train_dev200` | `aesop_test_991` |
 
 `aesop_train_dev200` is only for metric calibration (and zero-shot format sanity checks);

@@ -64,6 +64,17 @@ def test_ensure_count_list_refuses_two_size_named_lists(tmp_path):
         ensure_count_list(tmp_path, "vwp", "val", ["1"], {"1"}, _DROPS)
 
 
+def test_ensure_count_list_leaves_samples_out(tmp_path):
+    write_ids(tmp_path / "vwp_train_1.txt", ["1"])
+    write_ids(tmp_path / "vwp_train_2.txt", ["1", "2"])
+
+    ensure_count_list(
+        tmp_path, "vwp", "train", ["1", "2"], {"1", "2"}, _DROPS, samples={"vwp_train_1.txt"}
+    )
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["vwp_train_1.txt", "vwp_train_2.txt"]
+
+
 def test_count_lists_finds_only_lists_named_by_their_size(tmp_path):
     write_ids(tmp_path / "vwp_train_dev2.txt", ["1"])
     write_ids(tmp_path / "vwp_train_5.txt", ["1"])
