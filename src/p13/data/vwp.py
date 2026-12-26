@@ -545,14 +545,16 @@ def pick_validation_movies(
 def _check_movie_split(
     lists: dict[str, list[str]],
     train_name: str,
+    samples: set[str],
     movie_of: dict[str, str],
     scene_of: dict[str, str],
     test_movies: set[str],
 ) -> None:
     """Raise unless the VWP train lists keep test, validation and train apart.
 
-    ``lists`` maps each list name to its ids; ``train_name`` is the train list and every
-    other list is a validation list. No list may have a story from a test movie, and no
+    ``lists`` maps each list name to its ids; ``train_name`` is the train list, ``samples``
+    are smaller samples of it and every other list is a validation list. No list may have a
+    story from a test movie, a sample may only have stories of the train list, and no
     validation list may share a movie or a scene with the train list.
     """
     train = lists[train_name]
@@ -567,6 +569,14 @@ def _check_movie_split(
                 f"(e.g. {min(used)}); delete it and run p13-prepare again"
             )
         if name == train_name:
+            continue
+        if name in samples:
+            extra = set(ids) - set(train)
+            if extra:
+                raise RuntimeError(
+                    f"{name} has {len(extra)} stories that are not in {train_name} "
+                    f"(e.g. {min(extra)}); delete {name} and make it again"
+                )
             continue
         shared_movies = movies & train_movies
         shared_scenes = {scene_of[i] for i in ids} & train_scenes
@@ -596,7 +606,9 @@ def _write_id_lists(
       other movies, whole movies are picked (:func:`pick_validation_movies`) until they hold
       N = ``data.dev_subset_size`` scenes: the **validation** list ``vwp_train_dev<N>``, one
       story per scene. Every kept story of the remaining movies is the **train** list
-      ``vwp_train_<n>``, named by its size and kept like ``vwp_val_<n>``.
+      ``vwp_train_<n>``, named by its size and kept like ``vwp_val_<n>``. If there are
+      several, the largest is the train list and the others are samples of it
+      (``vwp_train_1000``, from ``data/choose_vwp_train.py``).
 
     Every committed list of the split is checked first: raises if a listed story was not
     built (e.g. one of its images is missing or broken). For train, the lists as they will
@@ -622,13 +634,14 @@ def _write_id_lists(
     train_ids = sorted(train_pool, key=lambda i: (len(i), i))
 
     dev_path = subset_path(splits_dir, "vwp", "train", size)
-    sized = count_lists(splits_dir, "vwp", "train")
+    sized = sorted(count_lists(splits_dir, "vwp", "train"), key=lambda p: len(read_ids(p)))
+    samples = {p.name for p in sized[:-1]}
     new_train_path = subset_file(splits_dir, "vwp", "train", str(len(train_ids)))
-    train_path = sized[0] if sized else new_train_path
+    train_path = sized[-1] if sized else new_train_path
     lists = {p.name: read_ids(p) for p in committed_lists(splits_dir, "vwp", "train")}
     lists.setdefault(dev_path.name, dev_ids)
     lists.setdefault(train_path.name, train_ids)
-    _check_movie_split(lists, train_path.name, movie_of, scene_of, test_movies)
+    _check_movie_split(lists, train_path.name, samples, movie_of, scene_of, test_movies)
     log.info(
         "VWP train lists: %d stories of %d val movies in no list; validation %d movies, "
         "%d scenes, %d stories (%d unused); train %d movies, %d stories",
@@ -641,7 +654,7 @@ def _write_id_lists(
         len({movie_of[i] for i in train_ids}),
         len(train_ids),
     )
-    ensure_count_list(splits_dir, "vwp", "train", train_ids, built, drops)
+    ensure_count_list(splits_dir, "vwp", "train", train_ids, built, drops, samples)
     ensure_id_list(dev_path, dev_ids, built, drops)
 
 
