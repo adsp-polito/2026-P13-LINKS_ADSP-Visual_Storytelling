@@ -182,23 +182,45 @@ def load_train_records(cfg: ExperimentConfig) -> list[StoryRecord]:
     return records
 
 
-def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
-    """Load dev-time validation records from ``cfg.train.eval_split``.
-
-    Blocks ``aesop`` and any Frozen Test split. Set ``train.eval_steps = 0`` to disable
-    train-time evaluation; otherwise a missing split, subset file, or empty eval set fails
-    loudly so validation is never skipped by mistake.
-    """
-    if cfg.train.eval_steps <= 0:
-        return []
-    split = cfg.train.eval_split
-    if not split:
+def resolve_eval_split(cfg: ExperimentConfig, dataset: str) -> str:
+    """Return the train-time validation split for ``dataset`` from ``cfg.train.eval_split``."""
+    raw = cfg.train.eval_split
+    if isinstance(raw, str):
+        if not raw:
+            raise ValueError(
+                "train.eval_split is empty while train.eval_steps > 0; "
+                "set train.eval_split or pass --set train.eval_steps=0 to train without validation"
+            )
+        return raw
+    if not raw:
         raise ValueError(
             "train.eval_split is empty while train.eval_steps > 0; "
             "set train.eval_split or pass --set train.eval_steps=0 to train without validation"
         )
+    split = raw.get(dataset)
+    if not split:
+        raise ValueError(
+            f"train.eval_split has no entry for {dataset!r} (got {raw!r}); "
+            "add every training dataset or pass --set train.eval_steps=0 "
+            "to train without validation"
+        )
+    return split
+
+
+def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
+    """Load dev-time validation records from ``cfg.train.eval_split``.
+
+    ``cfg.train.eval_split`` may be one split name (``"val"`` / ``"train"``) or a per-dataset
+    mapping (``{"vist": "val", "vwp": "train"}``) for mixed-dataset training. Blocks ``aesop``
+    and any Frozen Test split. Set ``train.eval_steps = 0`` to disable train-time evaluation;
+    otherwise a missing split, subset file, or empty eval set fails loudly so validation is
+    never skipped by mistake.
+    """
+    if cfg.train.eval_steps <= 0:
+        return []
     records: list[StoryRecord] = []
     for ds in cfg.data.datasets:
+        split = resolve_eval_split(cfg, ds)
         _assert_trainable_dataset(ds, purpose="train-time evaluation")
         _assert_not_final_split(cfg, ds, split, purpose="train-time evaluation")
         try:
@@ -210,8 +232,8 @@ def load_eval_records(cfg: ExperimentConfig) -> list[StoryRecord]:
             ) from exc
     if not records:
         raise ValueError(
-            f"no train-time eval records found for {cfg.data.datasets}/{split}/{cfg.data.subset} "
-            "(pass --set train.eval_steps=0 to train without validation)"
+            f"no train-time eval records found for {cfg.data.datasets}/{cfg.train.eval_split}/"
+            f"{cfg.data.subset} (pass --set train.eval_steps=0 to train without validation)"
         )
     return records
 
@@ -715,15 +737,20 @@ def train(
     eval_records = load_eval_records(cfg)
     check_train_leakage(cfg, train_records, eval_records)
 
+    if isinstance(cfg.train.eval_split, dict):
+        eval_desc = ",".join(
+            f"{ds}/{cfg.train.eval_split.get(ds, '?')}" for ds in cfg.data.datasets
+        )
+    else:
+        eval_desc = f"{','.join(cfg.data.datasets)}/{cfg.train.eval_split}"
     log.info(
-        "training records: %d (%s/%s/%s); eval records: %d (%s/%s/%s)",
+        "training records: %d (%s/%s/%s); eval records: %d (%s/%s)",
         len(train_records),
         ",".join(cfg.data.datasets),
         cfg.train.train_split,
         cfg.train.train_subset,
         len(eval_records),
-        ",".join(cfg.data.datasets),
-        cfg.train.eval_split,
+        eval_desc,
         cfg.data.subset,
     )
     warn_eval_schedule(cfg, len(train_records), has_eval=bool(eval_records))

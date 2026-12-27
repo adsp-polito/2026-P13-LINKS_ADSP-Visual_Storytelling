@@ -33,6 +33,7 @@ from p13.train.sft import (
     load_eval_records,
     load_train_records,
     mask_prompt_labels,
+    resolve_eval_split,
     train,
     verify_resume_config,
     warn_eval_schedule,
@@ -527,6 +528,102 @@ def test_load_train_and_eval_records_guards_and_overlap_checks(tmp_path, caplog)
 
     # eval_steps <= 0 disables eval loading even when eval files are missing.
     assert load_eval_records(_make_cfg(tmp_path, train={"eval_steps": 0})) == []
+
+
+def test_mixed_dataset_per_dataset_eval_split_and_leakage(tmp_path):
+    # Share numeric story id "1" across vist/train and vwp/train to confirm dataset-keyed checks.
+    _write_records(tmp_path, "vist", "train", ["1", "2"])
+    _write_records(tmp_path, "vist", "val", ["10", "11"])
+    _write_records(tmp_path, "vwp", "train", ["1", "3", "20", "21"])
+    write_ids(tmp_path / "splits" / "vist_train_1000.txt", ["1", "2"])
+    write_ids(tmp_path / "splits" / "vist_val_dev2.txt", ["10", "11"])
+    write_ids(tmp_path / "splits" / "vwp_train_1000.txt", ["1", "3"])
+    write_ids(tmp_path / "splits" / "vwp_train_dev2.txt", ["20", "21"])
+
+    cfg = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={
+            "train_subset": "1000",
+            "eval_split": {"vist": "val", "vwp": "train"},
+            "epochs": 3.0,
+            "eval_steps": 25,
+            "save_steps": 25,
+        },
+    )
+    assert resolve_eval_split(cfg, "vist") == "val"
+    assert resolve_eval_split(cfg, "vwp") == "train"
+
+    train_records = load_train_records(cfg)
+    eval_records = load_eval_records(cfg)
+    assert [(r.dataset, r.split, r.id) for r in train_records] == [
+        ("vist", "train", "1"),
+        ("vist", "train", "2"),
+        ("vwp", "train", "1"),
+        ("vwp", "train", "3"),
+    ]
+    assert [(r.dataset, r.split, r.id) for r in eval_records] == [
+        ("vist", "val", "10"),
+        ("vist", "val", "11"),
+        ("vwp", "train", "20"),
+        ("vwp", "train", "21"),
+    ]
+    check_train_leakage(cfg, train_records, eval_records)
+
+    # Frozen Test split inside a per-dataset mapping must still be blocked.
+    cfg_vwp_test = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={"train_subset": "1000", "eval_split": {"vist": "val", "vwp": "val"}},
+    )
+    with pytest.raises(ValueError, match="held-out test split"):
+        load_eval_records(cfg_vwp_test)
+
+    # Missing dataset entry or empty mapping must fail loudly when eval_steps > 0.
+    cfg_missing = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={"train_subset": "1000", "eval_split": {"vist": "val"}},
+    )
+    with pytest.raises(ValueError, match="no entry for 'vwp'"):
+        load_eval_records(cfg_missing)
+
+    cfg_empty = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={"train_subset": "1000", "eval_split": {}},
+    )
+    with pytest.raises(ValueError, match=r"train\.eval_split is empty"):
+        load_eval_records(cfg_empty)
+
+    # eval_steps <= 0 still disables eval cleanly even with an empty mapping.
+    cfg_no_eval = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={"train_subset": "1000", "eval_split": {}, "eval_steps": 0},
+    )
+    assert load_eval_records(cfg_no_eval) == []
+
+    # Resume guard round-trips per-dataset eval_split and rejects changes.
+    ckpt_dir = cfg.run_dir / "checkpoints"
+    resolved = cfg.run_dir / "resolved_config.yaml"
+    (ckpt_dir / "checkpoint-25").mkdir(parents=True)
+    resolved.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
+    assert verify_resume_config(cfg, ckpt_dir, resolved) is True
+
+    cfg_diff = _make_cfg(
+        tmp_path,
+        data={"datasets": ["vist", "vwp"]},
+        train={
+            "train_subset": "1000",
+            "eval_split": "val",
+            "epochs": 3.0,
+            "eval_steps": 25,
+            "save_steps": 25,
+        },
+    )
+    with pytest.raises(RuntimeError, match="does not match current config"):
+        verify_resume_config(cfg_diff, ckpt_dir, resolved)
 
 
 def test_estimate_total_steps_and_warn_eval_schedule(tmp_path, caplog):

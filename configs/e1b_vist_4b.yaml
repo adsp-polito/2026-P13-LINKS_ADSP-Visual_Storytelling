@@ -18,8 +18,8 @@ data:
   subset: dev200
 
 prompt:
-  ids: [P3]                   # provisional: update to E0 dev winner after p13-eval finishes
-  train_id: P3
+  ids: [P2]                   # locked E0 dev winner
+  train_id: P2
 
 generation:
   max_new_tokens: 512
