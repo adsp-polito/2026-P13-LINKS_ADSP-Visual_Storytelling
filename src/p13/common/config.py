@@ -116,7 +116,7 @@ class TrainSection:
     eval_steps: int = 200
     save_steps: int = 200
     train_split: str = "train"
-    eval_split: str = "val"
+    eval_split: str | dict[str, str] = "val"
     train_subset: str | None = None
 
     def __post_init__(self) -> None:
@@ -377,7 +377,15 @@ def _coerce(tp: Any, value: Any, where: str) -> Any:
         if value is None and type(None) in args:
             return None
         inner = [a for a in args if a is not type(None)]
-        return _coerce(inner[0], value, where)
+        if len(inner) == 1:
+            return _coerce(inner[0], value, where)
+        for option in inner:
+            try:
+                return _coerce(option, value, where)
+            except ConfigError:
+                pass
+        names = [getattr(a, "__name__", str(a)) for a in inner]
+        raise ConfigError(f"{where}: expected one of {names}, got {value!r}")
     if origin is dict:
         if not isinstance(value, dict):
             raise ConfigError(f"{where}: expected a mapping, got {value!r}")
@@ -418,6 +426,21 @@ def _sanity_check(cfg: ExperimentConfig) -> None:
         raise ConfigError("data.max_image_side must be > 0")
     if cfg.train.per_device_batch_size < 1 or cfg.train.grad_accum < 1:
         raise ConfigError("train.per_device_batch_size and train.grad_accum must be >= 1")
+    if isinstance(cfg.train.eval_split, dict):
+        bad_ds = [d for d in cfg.train.eval_split if d not in DATASETS]
+        if bad_ds:
+            raise ConfigError(
+                f"train.eval_split: unknown dataset(s) {bad_ds}; expected {list(DATASETS)}"
+            )
+        bad_sp = {d: s for d, s in cfg.train.eval_split.items() if s not in SPLITS}
+        if bad_sp:
+            raise ConfigError(
+                f"train.eval_split: unknown split(s) {bad_sp}; expected {list(SPLITS)}"
+            )
+    elif cfg.train.eval_split and cfg.train.eval_split not in SPLITS:
+        raise ConfigError(
+            f"train.eval_split: unknown split {cfg.train.eval_split!r}; expected {list(SPLITS)}"
+        )
     for key in (
         "groovist_threshold",
         "obj_threshold",

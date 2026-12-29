@@ -126,7 +126,30 @@ def test_train_subset_validation_and_numeric_coercion():
             load_config("configs/e1_lora_2b_6gb.yaml", [f"train.train_subset={bad}"])
 
 
-def test_e1a_and_e1b_configs_match_splits_and_aligned_steps():
+def test_train_eval_split_str_and_mapping():
+    cfg_str = load_config("configs/e1_lora_2b_6gb.yaml", ["train.eval_split=train"])
+    assert cfg_str.train.eval_split == "train"
+
+    cfg_map = load_config(
+        "configs/e1_lora_2b_6gb.yaml", ["train.eval_split={vist: val, vwp: train}"]
+    )
+    assert cfg_map.train.eval_split == {"vist": "val", "vwp": "train"}
+
+    assert parse_config_dict({"train": {"eval_split": ""}}).train.eval_split == ""
+    assert parse_config_dict({"train": {"eval_split": {}}}).train.eval_split == {}
+
+    for bad in [
+        {"train": {"eval_split": "bogus"}},
+        {"train": {"eval_split": {"coco": "val"}}},
+        {"train": {"eval_split": {"vist": "dev"}}},
+        {"train": {"eval_split": ["val"]}},
+        {"train": {"eval_split": 123}},
+    ]:
+        with pytest.raises(ConfigError, match="eval_split"):
+            parse_config_dict(bad)
+
+
+def test_e1_and_e2_configs_match_splits_and_aligned_steps():
     from p13.train.sft import estimate_total_steps
 
     e1a = load_config("configs/e1a_vwp_4b.yaml")
@@ -134,13 +157,14 @@ def test_e1a_and_e1b_configs_match_splits_and_aligned_steps():
     assert (e1a.data.split, e1a.data.subset) == ("train", "dev200")
     assert (e1a.train.train_split, e1a.train.train_subset, e1a.train.eval_split) == (
         "train",
-        "5265",
+        "1000",
         "train",
     )
+    assert (e1a.prompt.ids, e1a.prompt.train_id) == (["P2"], "P2")
     assert e1a.effective_batch_size == 16
-    assert (e1a.train.eval_steps, e1a.train.save_steps) == (66, 66)
-    assert estimate_total_steps(e1a, 5265) == 330
-    assert 330 % e1a.train.eval_steps == 0
+    assert (e1a.train.eval_steps, e1a.train.save_steps) == (21, 21)
+    assert estimate_total_steps(e1a, 1000) == 189
+    assert 189 % e1a.train.eval_steps == 0
     assert e1a.generation.max_new_tokens == 512
     assert get_prompt(e1a.prompt.train_id)
 
@@ -152,9 +176,26 @@ def test_e1a_and_e1b_configs_match_splits_and_aligned_steps():
         "1000",
         "val",
     )
+    assert (e1b.prompt.ids, e1b.prompt.train_id) == (["P2"], "P2")
     assert e1b.effective_batch_size == 16
     assert (e1b.train.eval_steps, e1b.train.save_steps) == (21, 21)
     assert estimate_total_steps(e1b, 1000) == 189
     assert 189 % e1b.train.eval_steps == 0
     assert e1b.generation.max_new_tokens == 512
     assert get_prompt(e1b.prompt.train_id)
+
+    e2 = load_config("configs/e2_mix_4b.yaml")
+    assert (e2.experiment.id, e2.data.datasets) == ("E2", ["vist", "vwp"])
+    assert e2.data.subset == "dev200"
+    assert (e2.train.train_split, e2.train.train_subset, e2.train.eval_split) == (
+        "train",
+        "1000",
+        {"vist": "val", "vwp": "train"},
+    )
+    assert (e2.prompt.ids, e2.prompt.train_id) == (["P2"], "P2")
+    assert e2.effective_batch_size == 16
+    assert (e2.train.eval_steps, e2.train.save_steps) == (25, 25)
+    assert estimate_total_steps(e2, 2000) == 375
+    assert 375 % e2.train.eval_steps == 0
+    assert e2.generation.max_new_tokens == 512
+    assert get_prompt(e2.prompt.train_id)
